@@ -1,207 +1,355 @@
-import os
-import io
+from __future__ import annotations
+
+import atexit
 import base64
+import io
+import os
+import queue
+import threading
+from collections import Counter
+from contextlib import contextmanager
+
 import lancedb
 import numpy as np
-import pandas as pd
 import pyarrow as pa
 from PIL import Image
 
-THRESHOLD_CONFIDENT  = 0.80
-THRESHOLD_UNCERTAIN  = 0.69
+THRESHOLD_CONFIDENT      = 0.80
+THRESHOLD_UNCERTAIN      = 0.69
 MIN_EMBEDDINGS_UNCERTAIN = 5
-TOP_K_VOTE           = 5
+TOP_K_VOTE               = 5
+THUMB_MAX_SIDE           = 192
+
 
 def img_to_b64(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.save(buf, format="JPEG")
+    img.convert("RGB").save(buf, format="JPEG", quality=90)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
+
 
 def b64_to_img(b64_str: str) -> Image.Image:
     return Image.open(io.BytesIO(base64.b64decode(b64_str)))
 
-class PersonDatabase:
 
-    def __init__(
-        self,
-        db_uri: str    = "database/lancedb",
-        table_name: str = "identities",
-    ) -> None:
+def _shrink(img: Image.Image) -> Image.Image:
+    """Small independent copy for storage (keeps the write queue light)."""
+    t = img.convert("RGB")          # always returns a copy
+    t.thumbnail((THUMB_MAX_SIDE, THUMB_MAX_SIDE))
+    return t
+
+
+def _unit(x) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float32)
+    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12)
+
+
+class PersonDatabase:
+    """
+    LanceDB-backed identity store with an in-memory working copy.
+
+    * Every read (search / match / counts / labels) is served from RAM -> no disk I/O
+      and no `to_pandas()` on the inference path.
+    * Every write updates RAM immediately and is queued for a background writer thread,
+      which coalesces consecutive inserts into one `table.add()`.
+    * `defer_writes()` holds the queue back entirely (used while a video is processed)
+      and releases it as one batch afterwards.
+    """
+
+    def __init__(self, db_uri: str = "database/lancedb", table_name: str = "identities") -> None:
         self.db_uri     = db_uri
         self.table_name = table_name
+
+        # ---- in-memory working copy ----
+        self._lock      = threading.RLock()
+        self._embs      = np.empty((0, 0), np.float32)   # capacity x D (first _n rows valid)
+        self._ids       = np.empty(0, np.int32)
+        self._n         = 0
+        self._counts: Counter[int]            = Counter()
+        self._uid_label: dict[int, str | None] = {}
+        self._next_id_val = 1
+
+        # ---- write-behind machinery ----
+        self._ops: queue.Queue = queue.Queue()
+        self._deferred: list   = []
+        self._defer_depth      = 0
 
         os.makedirs(db_uri, exist_ok=True)
         self.db    = lancedb.connect(db_uri)
         self.table = None
-        self._load_table()
-
-    def _load_table(self) -> None:
         if self.table_name in self.db.table_names():
             self.table = self.db.open_table(self.table_name)
+            self._load_cache()
 
-    def _next_id(self) -> int:
-        if self.table is None or self.table.count_rows() == 0:
-            return 1
-        return int(self.table.to_pandas()["id"].max()) + 1
+        threading.Thread(target=self._writer_loop, name="lancedb-writer", daemon=True).start()
+        atexit.register(self.flush)
 
-    def _create_table_with_record(self, record: dict, dim: int) -> None:
-        schema = pa.schema([
-            pa.field("id",        pa.int32()),
-            pa.field("label",     pa.string()),
-            pa.field("thumbnail", pa.string()),
-            pa.field("embedding", pa.list_(pa.float32(), dim)),
-        ])
-        self.table = self.db.create_table(
-            self.table_name, data=[record], schema=schema
-        )
-
-    # --- New Methods for In-Memory Operations ---
-
-    def get_all_records(self) -> pd.DataFrame:
-        """Returns the entire database table as a Pandas DataFrame."""
-        if self.table is None or self.table.count_rows() == 0:
-            return pd.DataFrame()
-        return self.table.to_pandas()
-
-    def batch_add(self, records: list[dict]) -> None:
-        """Takes a list of raw records (with PIL images) and batch inserts them."""
-        if not records:
+    # ------------------------------------------------------------------ #
+    #  Startup load (the only full-table read)
+    # ------------------------------------------------------------------ #
+    def _load_cache(self) -> None:
+        if self.table.count_rows() == 0:
             return
+        df = self.table.to_pandas()
+        embs = _unit(np.stack(df["embedding"].to_numpy()))
+        ids  = df["id"].to_numpy(np.int32)
 
-        formatted_records = []
-        for r in records:
-            rec = r.copy()
-            if isinstance(rec["thumbnail"], Image.Image):
-                rec["thumbnail"] = img_to_b64(rec["thumbnail"])
-            formatted_records.append(rec)
+        self._embs = np.ascontiguousarray(embs)
+        self._ids  = ids.copy()
+        self._n    = len(df)
+        self._counts = Counter(ids.tolist())
+        for uid, label in zip(df["id"].tolist(), df["label"].tolist()):
+            uid = int(uid)
+            valid = label if isinstance(label, str) and label.strip() else None
+            self._uid_label[uid] = self._uid_label.get(uid) or valid
+        self._next_id_val = int(ids.max()) + 1
 
+    # ------------------------------------------------------------------ #
+    #  In-memory primitives (call with lock held)
+    # ------------------------------------------------------------------ #
+    def _append_mem(self, uid: int, emb: np.ndarray) -> np.ndarray:
+        emb = _unit(emb)
+        if self._n == self._embs.shape[0]:
+            cap  = max(1024, self._n * 2)
+            embs = np.empty((cap, emb.shape[0]), np.float32)
+            ids  = np.empty(cap, np.int32)
+            if self._n:
+                embs[:self._n] = self._embs[:self._n]
+                ids[:self._n]  = self._ids[:self._n]
+            self._embs, self._ids = embs, ids
+        self._embs[self._n] = emb
+        self._ids[self._n]  = uid
+        self._n += 1
+        self._counts[uid] += 1
+        self._next_id_val = max(self._next_id_val, uid + 1)
+        return emb
+
+    # ------------------------------------------------------------------ #
+    #  Write-behind
+    # ------------------------------------------------------------------ #
+    def _enqueue(self, op: tuple) -> None:
+        with self._lock:
+            if self._defer_depth:
+                self._deferred.append(op)
+            else:
+                self._ops.put(op)
+
+    @contextmanager
+    def defer_writes(self):
+        """No DB I/O at all inside this block; everything is released as one batch on exit."""
+        with self._lock:
+            self._defer_depth += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._defer_depth -= 1
+                if self._defer_depth == 0:
+                    for op in self._deferred:
+                        self._ops.put(op)
+                    self._deferred.clear()
+
+    def flush(self) -> None:
+        """Block until every queued write has hit disk (also runs at interpreter exit)."""
+        with self._lock:
+            for op in self._deferred:
+                self._ops.put(op)
+            self._deferred.clear()
+        self._ops.join()
+
+    def _writer_loop(self) -> None:
+        while True:
+            batch = [self._ops.get()]
+            try:
+                while True:
+                    batch.append(self._ops.get_nowait())
+            except queue.Empty:
+                pass
+            try:
+                self._apply(batch)
+            except Exception as exc:                       # never kill the writer
+                print(f"[db] background write failed: {exc!r}")
+            finally:
+                for _ in batch:
+                    self._ops.task_done()
+
+    def _apply(self, ops: list[tuple]) -> None:
+        pending: list[dict] = []
+
+        def flush_adds() -> None:
+            if pending:
+                self._write_rows(pending)
+                pending.clear()
+
+        for op in ops:
+            kind = op[0]
+            if kind == "add":
+                pending.append(op[1])
+                continue
+            flush_adds()
+            if self.table is None:
+                continue
+            if kind == "relabel":
+                _, uid, label = op
+                self.table.update(where=f"id = {int(uid)}", values={"label": label})
+            elif kind == "merge":
+                _, src, dst, label = op
+                self.table.update(where=f"id = {int(dst)}", values={"label": label})
+                self.table.update(where=f"id = {int(src)}", values={"id": int(dst), "label": label})
+        flush_adds()
+
+    def _write_rows(self, recs: list[dict]) -> None:
+        rows = [
+            {
+                "id":        int(r["id"]),
+                "label":     r["label"],
+                "thumbnail": img_to_b64(r["thumb"]),
+                "embedding": r["emb"].astype(np.float32).tolist(),
+            }
+            for r in recs
+        ]
         if self.table is None:
-            dim = len(formatted_records[0]["embedding"])
-            self._create_table_with_record(formatted_records[0], dim)
-            if len(formatted_records) > 1:
-                self.table.add(formatted_records[1:])
+            dim = len(rows[0]["embedding"])
+            schema = pa.schema([
+                pa.field("id",        pa.int32()),
+                pa.field("label",     pa.string()),
+                pa.field("thumbnail", pa.string()),
+                pa.field("embedding", pa.list_(pa.float32(), dim)),
+            ])
+            self.table = self.db.create_table(self.table_name, data=rows, schema=schema)
         else:
-            self.table.add(formatted_records)
+            self.table.add(rows)
 
-    # --- Retained Legacy Methods ---
-
-    def _embedding_count(self, uid: int, df: pd.DataFrame | None = None) -> int:
-        if self.table is None or self.table.count_rows() == 0:
-            return 0
-        if df is None:
-            df = self.table.to_pandas()
-        return int((df["id"] == uid).sum())
-
+    # ------------------------------------------------------------------ #
+    #  Reads (RAM only)
+    # ------------------------------------------------------------------ #
     def get_embedding_count(self, uid: int) -> int:
-        return self._embedding_count(uid)
+        with self._lock:
+            return int(self._counts.get(uid, 0))
 
-    def search(self, emb: np.ndarray, exclude_uids: set[int] | list[int] | None = None) -> tuple[int | None, str | None, float | None]:
-        if self.table is None or self.table.count_rows() == 0:
-            return None, None, None
-
-        k = max(TOP_K_VOTE, 1)
-        query = (
-            self.table
-            .search(np.array(emb, dtype=np.float32), vector_column_name="embedding")
-            .metric("dot")
-        )
-
-        if exclude_uids:
-            exclude_str = ", ".join(map(str, exclude_uids))
-            if exclude_str:
-                query = query.where(f"id NOT IN ({exclude_str})")
-
-        results = query.limit(k).to_pandas()
-
-        if results.empty:
-            return None, None, None
-
-        results["similarity"] = 1.0 - results["_distance"].astype(float)
-        top1       = results.iloc[0]
-        best_sim   = float(top1["similarity"])
-
-        if best_sim >= THRESHOLD_CONFIDENT:
-            return int(top1["id"]), top1["label"], best_sim
-
-        if best_sim < THRESHOLD_UNCERTAIN:
-            return None, None, best_sim
-
-        candidates = results[results["similarity"] >= THRESHOLD_UNCERTAIN]
-        if candidates.empty:
-            return None, None, best_sim
-
-        vote_counts = candidates["id"].value_counts()
-        winner_uid  = int(vote_counts.idxmax())
-        winner_rows = candidates[candidates["id"] == winner_uid]
-        winner_sim  = float(winner_rows["similarity"].max())
-
-        emb_count = self._embedding_count(winner_uid)
-        if emb_count < MIN_EMBEDDINGS_UNCERTAIN:
-            return None, None, best_sim
-
-        winner_label = winner_rows.iloc[0]["label"]
-        return winner_uid, winner_label, winner_sim
-
-    def create_identity(self, emb: np.ndarray, thumbnail: Image.Image) -> int:
-        new_id  = self._next_id()
-        emb_f32 = np.array(emb, dtype=np.float32)
-        record  = {
-            "id":        new_id,
-            "label":     None,
-            "thumbnail": img_to_b64(thumbnail),
-            "embedding": emb_f32.tolist(),
-        }
-
-        if self.table is None:
-            self._create_table_with_record(record, dim=len(emb_f32))
-        else:
-            self.table.add([record])
-
-        return new_id
-
-    def add_embedding(self, uid: int, emb: np.ndarray, thumbnail: Image.Image) -> None:
-        if self.table is None:
-            return
-        rows  = self.table.search().where(f"id = {uid}").limit(1).to_pandas()
-        label = rows.iloc[0]["label"] if not rows.empty else None
-        record = {
-            "id":        uid,
-            "label":     label,
-            "thumbnail": img_to_b64(thumbnail),
-            "embedding": np.array(emb, dtype=np.float32).tolist(),
-        }
-        self.table.add([record])
-
-    def assign_label_and_merge(self, source_uid: int, new_label: str) -> None:
-        if self.table is None or not new_label.strip():
-            return
-        label  = new_label.strip()
-        df_all = self.table.to_pandas()
-        existing = df_all[(df_all["label"] == label) & (df_all["id"] != source_uid)]
-
-        if not existing.empty:
-            other_uid = int(existing.iloc[0]["id"])
-            keep_uid  = min(source_uid, other_uid)
-            drop_uid  = max(source_uid, other_uid)
-
-            df_keep = df_all[df_all["id"] == keep_uid].copy()
-            df_drop = df_all[df_all["id"] == drop_uid].copy()
-
-            df_keep["label"] = label
-            df_drop["id"]    = keep_uid
-            df_drop["label"] = label
-
-            self.table.delete(f"id = {keep_uid}")
-            self.table.delete(f"id = {drop_uid}")
-
-            combined = pd.concat([df_keep, df_drop], ignore_index=True)
-            self.table.add(combined.to_dict(orient="records"))
-        else:
-            self.table.update(where=f"id = {source_uid}", values={"label": label})
+    def get_label(self, uid: int) -> str | None:
+        with self._lock:
+            return self._uid_label.get(uid)
 
     def get_ui_options(self) -> list[str]:
-        if self.table is None or self.table.count_rows() == 0:
-            return []
-        df     = self.table.to_pandas()
-        labels = df["label"].dropna().unique().tolist()
-        return sorted(str(l) for l in labels if str(l).strip())
+        with self._lock:
+            return sorted({l for l in self._uid_label.values() if l and l.strip()})
+
+    def search(
+        self,
+        emb: np.ndarray,
+        exclude_uids: set[int] | list[int] | None = None,
+    ) -> tuple[int | None, str | None, float | None]:
+        """Single-query search with the confident / uncertain-vote logic (image mode)."""
+        with self._lock:
+            if self._n == 0:
+                return None, None, None
+
+            sims = self._embs[:self._n] @ _unit(emb)
+            ids  = self._ids[:self._n]
+            if exclude_uids:
+                sims = np.where(np.isin(ids, list(exclude_uids)), -np.inf, sims)
+
+            k   = min(TOP_K_VOTE, sims.size)
+            top = np.argpartition(-sims, k - 1)[:k]
+            top = top[np.argsort(-sims[top])]
+            top = top[np.isfinite(sims[top])]
+            if top.size == 0:
+                return None, None, None
+
+            best_sim = float(sims[top[0]])
+            best_uid = int(ids[top[0]])
+
+            if best_sim >= THRESHOLD_CONFIDENT:
+                return best_uid, self._uid_label.get(best_uid), best_sim
+            if best_sim < THRESHOLD_UNCERTAIN:
+                return None, None, best_sim
+
+            cand = [i for i in top if sims[i] >= THRESHOLD_UNCERTAIN]
+            if not cand:
+                return None, None, best_sim
+
+            votes      = Counter(int(ids[i]) for i in cand)      # ties -> highest similarity first
+            winner     = votes.most_common(1)[0][0]
+            winner_sim = max(float(sims[i]) for i in cand if int(ids[i]) == winner)
+
+            if self._counts[winner] < MIN_EMBEDDINGS_UNCERTAIN:
+                return None, None, best_sim
+            return winner, self._uid_label.get(winner), winner_sim
+
+    def match_batch(
+        self,
+        embs: np.ndarray,
+        threshold: float = THRESHOLD_UNCERTAIN,
+        exclude_uids: set[int] | None = None,
+    ) -> list[tuple[int | None, str | None, float | None]]:
+        """
+        Batched matching with a one-to-one constraint (a UID can be given to at most one query,
+        and never to a UID in `exclude_uids`). Returns [(uid, label, sim)] per query;
+        uid is None when nothing reached `threshold` (sim is then the best similarity seen).
+        """
+        q = len(embs)
+        with self._lock:
+            if self._n == 0 or q == 0:
+                return [(None, None, None)] * q
+
+            sims = _unit(embs) @ self._embs[:self._n].T          # (Q, N)  - tiny matmul
+            ids  = self._ids[:self._n]
+            if exclude_uids:
+                sims[:, np.isin(ids, list(exclude_uids))] = -1.0
+            best = sims.max(axis=1)
+
+            qi, ri = np.nonzero(sims >= threshold)
+            pairs  = sorted(
+                zip(sims[qi, ri].tolist(), qi.tolist(), ids[ri].tolist()), reverse=True
+            )
+
+            out: list = [None] * q
+            used_u: set[int] = set()
+            for sim, i, uid in pairs:
+                if out[i] is None and uid not in used_u:
+                    out[i] = (uid, self._uid_label.get(uid), sim)
+                    used_u.add(uid)
+            return [o if o is not None else (None, None, float(best[i])) for i, o in enumerate(out)]
+
+    # ------------------------------------------------------------------ #
+    #  Writes (RAM now, disk later)
+    # ------------------------------------------------------------------ #
+    def create_identity(self, emb: np.ndarray, thumbnail: Image.Image) -> int:
+        with self._lock:
+            uid = self._next_id_val
+            self._uid_label[uid] = None
+            e = self._append_mem(uid, emb)
+            self._enqueue(("add", {"id": uid, "label": None, "emb": e, "thumb": _shrink(thumbnail)}))
+            return uid
+
+    def add_embedding(self, uid: int, emb: np.ndarray, thumbnail: Image.Image) -> None:
+        with self._lock:
+            if uid not in self._uid_label:
+                return
+            e = self._append_mem(uid, emb)
+            self._enqueue(("add", {"id": uid, "label": self._uid_label[uid], "emb": e,
+                                   "thumb": _shrink(thumbnail)}))
+
+    def assign_label_and_merge(self, source_uid: int, new_label: str) -> tuple[int, int | None]:
+        """
+        Sets the label of `source_uid`; if another identity already has that label the two are
+        merged into the smaller id. Returns (final_uid, merged_away_uid | None).
+        """
+        label = (new_label or "").strip()
+        with self._lock:
+            if not label or source_uid not in self._uid_label:
+                return source_uid, None
+
+            other = next((u for u, l in self._uid_label.items() if l == label and u != source_uid), None)
+            if other is None:
+                self._uid_label[source_uid] = label
+                self._enqueue(("relabel", source_uid, label))
+                return source_uid, None
+
+            keep, drop = min(source_uid, other), max(source_uid, other)
+            self._ids[:self._n][self._ids[:self._n] == drop] = keep
+            self._counts[keep] += self._counts.pop(drop, 0)
+            self._uid_label.pop(drop, None)
+            self._uid_label[keep] = label
+            self._enqueue(("merge", drop, keep, label))
+            return keep, drop
