@@ -67,7 +67,7 @@ def on_file_change(path):
 
     if path:
         gr.Warning("Unsupported file type. Upload an image or a video.")
-    return (   # cleared / unsupported -> default layout
+    return (
         gr.update(value=None, visible=True), gr.update(value=None, visible=False),
         gr.update(visible=True), gr.update(visible=False),
         blank_dd, _count_label(0), NO_METRICS, None, "", {}, None, VIDEO_HINT,
@@ -151,73 +151,372 @@ def on_save_and_label(choice_key, session_det, new_label, original_image):
 
 
 # --------------------------------------------------------------------------- #
+#  Identity Management Dashboard helpers & callbacks
+# --------------------------------------------------------------------------- #
+def _id_choice_label(item: dict) -> str:
+    lbl = item["label"] if item["label"] else "Unlabeled"
+    return f"ID {item['uid']} — {lbl} ({item['count']} img{'s' if item['count'] != 1 else ''})"
+
+
+def _build_manager_state(
+    search_text: str = "",
+    label_filter: str = "All",
+    preferred_uid: int | None = None,
+    preferred_row_idx: int | None = None,
+    status_msg: str | None = None,
+):
+    all_ids = db.list_identities()
+    total_ids = len(all_ids)
+    labeled_ids = sum(1 for x in all_ids if x["label"])
+    unlabeled_ids = total_ids - labeled_ids
+    total_imgs = sum(x["count"] for x in all_ids)
+
+    summary = (
+        f"**Total Identities:** {total_ids} "
+        f"({labeled_ids} labeled, {unlabeled_ids} unlabeled) &nbsp;|&nbsp; "
+        f"**Total Stored Images:** {total_imgs}"
+    )
+
+    q = (search_text or "").strip().lower()
+    filtered = []
+    for item in all_ids:
+        if label_filter == "Labeled" and not item["label"]:
+            continue
+        if label_filter == "Unlabeled" and item["label"]:
+            continue
+        if q:
+            uid_str = str(item["uid"])
+            lbl_str = (item["label"] or "unlabeled").lower()
+            if q not in uid_str and f"id {uid_str}" not in q and q not in lbl_str:
+                continue
+        filtered.append(item)
+
+    table_rows = [
+        [item["uid"], item["label"] or "— Unlabeled —", item["count"]]
+        for item in filtered
+    ]
+    visible_uids = [item["uid"] for item in filtered]
+
+    all_choices = [(_id_choice_label(item), item["uid"]) for item in all_ids]
+    all_uid_set = {item["uid"] for item in all_ids}
+
+    if preferred_uid in all_uid_set:
+        selected_uid = preferred_uid
+    elif visible_uids:
+        selected_uid = visible_uids[0]
+    elif all_ids:
+        selected_uid = all_ids[0]["uid"]
+    else:
+        selected_uid = None
+
+    if selected_uid is not None:
+        current_label = db.get_label(selected_uid) or ""
+        merge_choices = [
+            (_id_choice_label(item), item["uid"])
+            for item in all_ids
+            if item["uid"] != selected_uid
+        ]
+        img_pairs = db.get_identity_images(selected_uid)
+        row_uids = [ruid for ruid, _ in img_pairs]
+        gallery_items = [
+            (pil_img, f"#{idx + 1} · {ruid[:6]}")
+            for idx, (ruid, pil_img) in enumerate(img_pairs)
+        ]
+        gallery_hdr = f"#### Stored Images for ID {selected_uid} ({len(gallery_items)})"
+    else:
+        current_label = ""
+        merge_choices = []
+        row_uids = []
+        gallery_items = []
+        gallery_hdr = "#### Stored Images (0)"
+
+    # Restore/advance selected gallery image if requested (e.g., right after deleting one)
+    if preferred_row_idx is not None and row_uids:
+        idx = min(max(0, preferred_row_idx), len(row_uids) - 1)
+        sel_row_uid = row_uids[idx]
+        img_info = f"**Selected:** Image #{idx + 1} of {len(row_uids)} (`{sel_row_uid[:8]}`)"
+        del_img_btn = gr.update(interactive=True)
+    else:
+        sel_row_uid = None
+        img_info = (
+            "Click an image above to select it for deletion."
+            if row_uids else "No stored images for this identity."
+        )
+        del_img_btn = gr.update(interactive=False)
+
+    return (
+        summary,
+        table_rows,
+        visible_uids,
+        gr.update(choices=all_choices, value=selected_uid),
+        current_label,
+        gr.update(choices=merge_choices, value=None),
+        False,                                          # reset delete-ID confirmation checkbox
+        gallery_hdr,
+        gallery_items,
+        row_uids,
+        sel_row_uid,
+        img_info,
+        del_img_btn,
+        status_msg if status_msg is not None else gr.update(),
+        gr.update(choices=db.get_ui_options()),         # keep Tab 1 label dropdown synced
+    )
+
+
+def on_mgr_refresh(search_text, label_filter, current_uid):
+    return _build_manager_state(search_text, label_filter, preferred_uid=current_uid)
+
+
+def on_mgr_table_select(evt: gr.SelectData, visible_uids, search_text, label_filter):
+    row_idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else int(evt.index)
+    uid = visible_uids[row_idx] if 0 <= row_idx < len(visible_uids) else None
+    return _build_manager_state(search_text, label_filter, preferred_uid=uid, status_msg="")
+
+
+def on_mgr_dropdown_select(selected_uid, search_text, label_filter):
+    return _build_manager_state(search_text, label_filter, preferred_uid=selected_uid, status_msg="")
+
+
+def on_mgr_rename(selected_uid, new_label, search_text, label_filter):
+    if selected_uid is None:
+        return _build_manager_state(search_text, label_filter, status_msg="Select an identity first.")
+    _, msg = db.rename_identity(int(selected_uid), new_label)
+    return _build_manager_state(search_text, label_filter, preferred_uid=int(selected_uid), status_msg=msg)
+
+
+def on_mgr_merge(source_uid, target_uid, search_text, label_filter):
+    if source_uid is None or target_uid is None:
+        return _build_manager_state(
+            search_text, label_filter, preferred_uid=source_uid,
+            status_msg="Choose a target identity to merge into.",
+        )
+    ok, msg = db.merge_identities(int(source_uid), int(target_uid))
+    next_uid = int(target_uid) if ok else int(source_uid)
+    return _build_manager_state(search_text, label_filter, preferred_uid=next_uid, status_msg=msg)
+
+
+def on_mgr_delete_id(selected_uid, confirmed, search_text, label_filter):
+    if selected_uid is None:
+        return _build_manager_state(search_text, label_filter, status_msg="Select an identity first.")
+    if not confirmed:
+        return _build_manager_state(
+            search_text, label_filter, preferred_uid=int(selected_uid),
+            status_msg="Check **Confirm delete entire ID** before deleting.",
+        )
+    uid = int(selected_uid)
+    removed = db.delete_identity(uid)
+    return _build_manager_state(
+        search_text, label_filter, preferred_uid=None,
+        status_msg=f"✓ Deleted **ID {uid}** and {removed} stored image(s).",
+    )
+
+
+def on_mgr_gallery_select(evt: gr.SelectData, row_uids):
+    idx = int(evt.index)
+    if 0 <= idx < len(row_uids):
+        ruid = row_uids[idx]
+        return (
+            ruid,
+            f"**Selected:** Image #{idx + 1} of {len(row_uids)} (`{ruid[:8]}`)",
+            gr.update(interactive=True),
+        )
+    return None, "Click an image above to select it for deletion.", gr.update(interactive=False)
+
+
+def on_mgr_delete_image(selected_row_uid, row_uids, selected_uid, search_text, label_filter):
+    if not selected_row_uid:
+        return _build_manager_state(
+            search_text, label_filter, preferred_uid=selected_uid,
+            status_msg="Select an image in the gallery first.",
+        )
+    prev_idx = row_uids.index(selected_row_uid) if selected_row_uid in row_uids else 0
+    ok, uid, id_removed = db.delete_image(selected_row_uid)
+    if not ok:
+        return _build_manager_state(
+            search_text, label_filter, preferred_uid=selected_uid,
+            status_msg="Image was already removed.",
+        )
+    if id_removed:
+        msg = f"✓ Deleted last image of **ID {uid}**; empty identity removed."
+        return _build_manager_state(search_text, label_filter, preferred_uid=None, status_msg=msg)
+    msg = f"✓ Removed image from **ID {uid}**."
+    return _build_manager_state(
+        search_text, label_filter,
+        preferred_uid=uid, preferred_row_idx=prev_idx, status_msg=msg,
+    )
+
+
+# --------------------------------------------------------------------------- #
 #  UI
 # --------------------------------------------------------------------------- #
-with gr.Blocks(title="Identity Management Dashboard") as demo:
+with gr.Blocks(title="Anime Character Detector") as demo:
     session_detections = gr.State({})
     orig_image = gr.State(None)
 
-    gr.Markdown("# Identity Management Dashboard")
+    mgr_visible_uids = gr.State([])
+    mgr_row_uids = gr.State([])
+    mgr_selected_row_uid = gr.State(None)
 
-    with gr.Row():
-        with gr.Column(scale=2, min_width=0):
-            with gr.Group():
-                gr.Markdown("### Input (image or video)")
-                file_in = gr.File(
-                    label="Upload image or video",
-                    file_types=["image", "video"],
-                    type="filepath",
+    gr.Markdown("# Anime Character Detector")
+
+    with gr.Tabs():
+        # =================================================================== #
+        #  TAB 1: Detection & Tracking
+        # =================================================================== #
+        with gr.Tab("Detection & Tracking") as tab_detect:
+            with gr.Row():
+                with gr.Column(scale=2, min_width=0):
+                    with gr.Group():
+                        gr.Markdown("### Input (image or video)")
+                        file_in = gr.File(
+                            label="Upload image or video",
+                            file_types=["image", "video"],
+                            type="filepath",
+                            show_label=False,
+                        )
+                        with gr.Accordion("Video settings", open=False):
+                            blur_thr = gr.Slider(
+                                0, 500, value=video_inference.BLUR_THRESHOLD, step=5,
+                                label="Blur threshold (Variance of Laplacian)",
+                                info="Crops below this are never embedded. Raise it if IDs are wrong; "
+                                     "lower it if too many boxes stay gray.",
+                            )
+                        btn_run = gr.Button("Run Detection", variant="primary")
+
+                    with gr.Group():
+                        gr.Markdown("### Output")
+                        img_out = gr.Image(type="pil", interactive=False, show_label=False, visible=True)
+                        vid_out = gr.Video(interactive=False, show_label=False, visible=False)
+
+                with gr.Column(scale=1, min_width=360):
+                    # ---- image review panel ----
+                    with gr.Column(visible=True) as review_col:
+                        with gr.Group():
+                            gr.Markdown("### Review & Assign")
+                            det_count = gr.Markdown(_count_label(0))
+
+                            gr.Markdown("#### Select Detection")
+                            dd_detections = gr.Dropdown(
+                                label="Detections", choices=[], interactive=True, show_label=False
+                            )
+                            with gr.Row():
+                                with gr.Column(scale=3):
+                                    lbl_metrics = gr.Markdown(NO_METRICS)
+                                with gr.Column(scale=2):
+                                    img_thumb = gr.Image(
+                                        type="pil", interactive=False, show_label=False, height=100
+                                    )
+
+                            gr.Markdown("---")
+                            btn_new_id = gr.Button("Assign New ID")
+                            btn_save = gr.Button("Save Identity", variant="primary")
+                            gr.Markdown("---")
+
+                            gr.Markdown("#### Add / Update Label")
+                            combo_identity = gr.Dropdown(
+                                label="Identities", choices=db.get_ui_options(),
+                                allow_custom_value=True, interactive=True, show_label=False, filterable=True,
+                            )
+                            status_out = gr.Markdown("")
+
+                    # ---- video summary panel ----
+                    with gr.Column(visible=False) as vid_col:
+                        with gr.Group():
+                            gr.Markdown("### Status & Summary")
+                            vid_status_out = gr.Markdown(VIDEO_HINT)
+
+        # =================================================================== #
+        #  TAB 2: Identity Manager
+        # =================================================================== #
+        with gr.Tab("Identity Manager") as tab_manage:
+            mgr_summary = gr.Markdown("")
+
+            with gr.Row():
+                mgr_search = gr.Textbox(
+                    label="Search",
+                    placeholder="Filter by ID number or label…",
                     show_label=False,
+                    scale=3,
                 )
-                with gr.Accordion("Video settings", open=False):
-                    blur_thr = gr.Slider(
-                        0, 500, value=video_inference.BLUR_THRESHOLD, step=5,
-                        label="Blur threshold (Variance of Laplacian)",
-                        info="Crops below this are never embedded. Raise it if IDs are wrong; "
-                             "lower it if too many boxes stay gray.",
-                    )
-                btn_run = gr.Button("Run Detection", variant="primary")
+                mgr_filter = gr.Dropdown(
+                    choices=["All", "Labeled", "Unlabeled"],
+                    value="All",
+                    show_label=False,
+                    interactive=True,
+                    scale=1,
+                )
+                btn_mgr_refresh = gr.Button("Refresh", scale=0)
 
-            with gr.Group():
-                gr.Markdown("### Output")
-                img_out = gr.Image(type="pil", interactive=False, show_label=False, visible=True)
-                vid_out = gr.Video(interactive=False, show_label=False, visible=False)
+            with gr.Row():
+                # ---- Left: Identity Directory Table ----
+                with gr.Column(scale=5, min_width=320):
+                    with gr.Group():
+                        gr.Markdown("### Stored Identities")
+                        tbl_identities = gr.Dataframe(
+                            headers=["ID", "Label", "Images"],
+                            datatype=["number", "str", "number"],
+                            interactive=False,
+                            wrap=True,
+                        )
 
-        with gr.Column(scale=1, min_width=360):
-            # ---- image review panel ----
-            with gr.Column(visible=True) as review_col:
-                with gr.Group():
-                    gr.Markdown("### Review & Assign")
-                    det_count = gr.Markdown(_count_label(0))
+                # ---- Right: Inspector, Merge, Delete & Crop Gallery ----
+                with gr.Column(scale=7, min_width=420):
+                    with gr.Group():
+                        gr.Markdown("### Manage Selected Identity")
+                        dd_mgr_uid = gr.Dropdown(
+                            label="Selected Identity",
+                            choices=[],
+                            interactive=True,
+                            filterable=True,
+                        )
 
-                    gr.Markdown("#### Select Detection")
-                    dd_detections = gr.Dropdown(label="Detections", choices=[], interactive=True,
-                                                show_label=False)
-                    with gr.Row():
-                        with gr.Column(scale=3):
-                            lbl_metrics = gr.Markdown(NO_METRICS)
-                        with gr.Column(scale=2):
-                            img_thumb = gr.Image(type="pil", interactive=False, show_label=False, height=100)
+                        with gr.Row():
+                            txt_mgr_label = gr.Textbox(
+                                label="Label",
+                                placeholder="Character name (leave empty & save to clear label)",
+                                scale=3,
+                            )
+                            btn_mgr_rename = gr.Button("Save Label", variant="primary", scale=1)
 
-                    gr.Markdown("---")
-                    btn_new_id = gr.Button("Assign New ID")
-                    btn_save = gr.Button("Save Identity", variant="primary")
-                    gr.Markdown("---")
+                        with gr.Row():
+                            dd_mgr_merge_target = gr.Dropdown(
+                                label="Merge selected identity into…",
+                                choices=[],
+                                interactive=True,
+                                filterable=True,
+                                scale=3,
+                            )
+                            btn_mgr_merge = gr.Button("Merge IDs", scale=1)
 
-                    gr.Markdown("#### Add / Update Label")
-                    combo_identity = gr.Dropdown(
-                        label="Identities", choices=db.get_ui_options(),
-                        allow_custom_value=True, interactive=True, show_label=False, filterable=True,
-                    )
-                    status_out = gr.Markdown("")
+                        with gr.Row():
+                            chk_mgr_del_id = gr.Checkbox(
+                                label="Confirm delete entire ID",
+                                value=False,
+                                scale=3,
+                            )
+                            btn_mgr_del_id = gr.Button("Delete Identity", variant="stop", scale=1)
 
-            # ---- video summary panel ----
-            with gr.Column(visible=False) as vid_col:
-                with gr.Group():
-                    gr.Markdown("### Status & Summary")
-                    vid_status_out = gr.Markdown(VIDEO_HINT)
+                        mgr_status = gr.Markdown("")
 
-    # ---- events ----
+                    with gr.Group():
+                        mgr_gallery_hdr = gr.Markdown("#### Stored Images (0)")
+                        mgr_gallery = gr.Gallery(
+                            label="Stored Crops",
+                            columns=5,
+                            height=340,
+                            object_fit="contain",
+                            allow_preview=True,
+                            show_label=False,
+                        )
+                        with gr.Row():
+                            mgr_img_info = gr.Markdown("Click an image above to select it for deletion.")
+                            btn_mgr_del_img = gr.Button(
+                                "Delete Selected Image", variant="stop", interactive=False, scale=0
+                            )
+
+    # ----------------------------------------------------------------------- #
+    #  Tab 1 Events
+    # ----------------------------------------------------------------------- #
     file_in.change(
         fn=on_file_change,
         inputs=[file_in],
@@ -229,7 +528,7 @@ with gr.Blocks(title="Identity Management Dashboard") as demo:
         fn=on_run,
         inputs=[file_in, orig_image, session_detections, blur_thr],
         outputs=[img_out, vid_out, dd_detections, det_count, status_out, session_detections, vid_status_out],
-        concurrency_limit=1,          # one job at a time on the GPU
+        concurrency_limit=1,
     )
 
     dd_detections.change(
@@ -248,6 +547,99 @@ with gr.Blocks(title="Identity Management Dashboard") as demo:
         fn=on_save_and_label,
         inputs=[dd_detections, session_detections, combo_identity, orig_image],
         outputs=[status_out, combo_identity, session_detections, img_out, dd_detections],
+    )
+
+    # ----------------------------------------------------------------------- #
+    #  Tab 2 (Identity Manager) Events
+    # ----------------------------------------------------------------------- #
+    _MGR_OUTPUTS = [
+        mgr_summary,
+        tbl_identities,
+        mgr_visible_uids,
+        dd_mgr_uid,
+        txt_mgr_label,
+        dd_mgr_merge_target,
+        chk_mgr_del_id,
+        mgr_gallery_hdr,
+        mgr_gallery,
+        mgr_row_uids,
+        mgr_selected_row_uid,
+        mgr_img_info,
+        btn_mgr_del_img,
+        mgr_status,
+        combo_identity,
+    ]
+
+    tab_manage.select(
+        fn=on_mgr_refresh,
+        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    btn_mgr_refresh.click(
+        fn=on_mgr_refresh,
+        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    mgr_search.change(
+        fn=on_mgr_refresh,
+        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    mgr_filter.change(
+        fn=on_mgr_refresh,
+        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    tbl_identities.select(
+        fn=on_mgr_table_select,
+        inputs=[mgr_visible_uids, mgr_search, mgr_filter],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    dd_mgr_uid.input(
+        fn=on_mgr_dropdown_select,
+        inputs=[dd_mgr_uid, mgr_search, mgr_filter],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    btn_mgr_rename.click(
+        fn=on_mgr_rename,
+        inputs=[dd_mgr_uid, txt_mgr_label, mgr_search, mgr_filter],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    btn_mgr_merge.click(
+        fn=on_mgr_merge,
+        inputs=[dd_mgr_uid, dd_mgr_merge_target, mgr_search, mgr_filter],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    btn_mgr_del_id.click(
+        fn=on_mgr_delete_id,
+        inputs=[dd_mgr_uid, chk_mgr_del_id, mgr_search, mgr_filter],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    mgr_gallery.select(
+        fn=on_mgr_gallery_select,
+        inputs=[mgr_row_uids],
+        outputs=[mgr_selected_row_uid, mgr_img_info, btn_mgr_del_img],
+    )
+
+    btn_mgr_del_img.click(
+        fn=on_mgr_delete_image,
+        inputs=[mgr_selected_row_uid, mgr_row_uids, dd_mgr_uid, mgr_search, mgr_filter],
+        outputs=_MGR_OUTPUTS,
+    )
+
+    demo.load(
+        fn=on_mgr_refresh,
+        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
+        outputs=_MGR_OUTPUTS,
     )
 
 if __name__ == "__main__":

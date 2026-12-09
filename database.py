@@ -6,6 +6,7 @@ import io
 import os
 import queue
 import threading
+import uuid
 from collections import Counter
 from contextlib import contextmanager
 
@@ -33,7 +34,7 @@ def b64_to_img(b64_str: str) -> Image.Image:
 
 def _shrink(img: Image.Image) -> Image.Image:
     """Small independent copy for storage (keeps the write queue light)."""
-    t = img.convert("RGB")          # always returns a copy
+    t = img.convert("RGB")
     t.thumbnail((THUMB_MAX_SIDE, THUMB_MAX_SIDE))
     return t
 
@@ -47,8 +48,8 @@ class PersonDatabase:
     """
     LanceDB-backed identity store with an in-memory working copy.
 
-    * Every read (search / match / counts / labels) is served from RAM -> no disk I/O
-      and no `to_pandas()` on the inference path.
+    * Every read (search / match / counts / labels / gallery) is served from RAM -> no disk I/O
+      on the inference or dashboard path.
     * Every write updates RAM immediately and is queued for a background writer thread,
       which coalesces consecutive inserts into one `table.add()`.
     * `defer_writes()` holds the queue back entirely (used while a video is processed)
@@ -63,8 +64,10 @@ class PersonDatabase:
         self._lock      = threading.RLock()
         self._embs      = np.empty((0, 0), np.float32)   # capacity x D (first _n rows valid)
         self._ids       = np.empty(0, np.int32)
+        self._thumbs: list[str]   = []
+        self._row_uids: list[str] = []
         self._n         = 0
-        self._counts: Counter[int]            = Counter()
+        self._counts: Counter[int]             = Counter()
         self._uid_label: dict[int, str | None] = {}
         self._next_id_val = 1
 
@@ -84,29 +87,61 @@ class PersonDatabase:
         atexit.register(self.flush)
 
     # ------------------------------------------------------------------ #
-    #  Startup load (the only full-table read)
+    #  Startup load & schema upgrade
     # ------------------------------------------------------------------ #
     def _load_cache(self) -> None:
         if self.table.count_rows() == 0:
             return
         df = self.table.to_pandas()
-        embs = _unit(np.stack(df["embedding"].to_numpy()))
-        ids  = df["id"].to_numpy(np.int32)
+        embs   = _unit(np.stack(df["embedding"].to_numpy()))
+        ids    = df["id"].to_numpy(np.int32)
+        thumbs = [t if isinstance(t, str) else "" for t in df["thumbnail"].tolist()]
 
-        self._embs = np.ascontiguousarray(embs)
-        self._ids  = ids.copy()
-        self._n    = len(df)
-        self._counts = Counter(ids.tolist())
+        has_row_uid = "row_uid" in df.columns
+        if has_row_uid:
+            row_uids = [r if isinstance(r, str) and r else uuid.uuid4().hex for r in df["row_uid"].tolist()]
+        else:
+            row_uids = [uuid.uuid4().hex for _ in range(len(df))]
+
+        self._embs     = np.ascontiguousarray(embs)
+        self._ids      = ids.copy()
+        self._thumbs   = thumbs
+        self._row_uids = row_uids
+        self._n        = len(df)
+        self._counts   = Counter(ids.tolist())
+
         for uid, label in zip(df["id"].tolist(), df["label"].tolist()):
             uid = int(uid)
             valid = label if isinstance(label, str) and label.strip() else None
             self._uid_label[uid] = self._uid_label.get(uid) or valid
         self._next_id_val = int(ids.max()) + 1
 
+        # Ensure legacy tables have `row_uid` on disk for exact single-image deletion
+        if not has_row_uid:
+            dim = embs.shape[1]
+            schema = pa.schema([
+                pa.field("id",        pa.int32()),
+                pa.field("label",     pa.string()),
+                pa.field("thumbnail", pa.string()),
+                pa.field("embedding", pa.list_(pa.float32(), dim)),
+                pa.field("row_uid",   pa.string()),
+            ])
+            rows = [
+                {
+                    "id":        int(uid),
+                    "label":     self._uid_label.get(int(uid)),
+                    "thumbnail": thumb,
+                    "embedding": emb.astype(np.float32).tolist(),
+                    "row_uid":   ruid,
+                }
+                for uid, thumb, emb, ruid in zip(ids.tolist(), thumbs, embs, row_uids)
+            ]
+            self.table = self.db.create_table(self.table_name, data=rows, schema=schema, mode="overwrite")
+
     # ------------------------------------------------------------------ #
     #  In-memory primitives (call with lock held)
     # ------------------------------------------------------------------ #
-    def _append_mem(self, uid: int, emb: np.ndarray) -> np.ndarray:
+    def _append_mem(self, uid: int, emb: np.ndarray, thumb_b64: str, row_uid: str) -> np.ndarray:
         emb = _unit(emb)
         if self._n == self._embs.shape[0]:
             cap  = max(1024, self._n * 2)
@@ -118,10 +153,26 @@ class PersonDatabase:
             self._embs, self._ids = embs, ids
         self._embs[self._n] = emb
         self._ids[self._n]  = uid
+        self._thumbs.append(thumb_b64)
+        self._row_uids.append(row_uid)
         self._n += 1
         self._counts[uid] += 1
         self._next_id_val = max(self._next_id_val, uid + 1)
         return emb
+
+    def _compact_mem(self, keep_mask: np.ndarray) -> None:
+        """Compact parallel RAM arrays using boolean `keep_mask` of length `self._n`."""
+        new_n = int(keep_mask.sum())
+        if new_n > 0:
+            self._embs[:new_n] = self._embs[:self._n][keep_mask]
+            self._ids[:new_n]  = self._ids[:self._n][keep_mask]
+        self._thumbs   = [t for t, k in zip(self._thumbs, keep_mask) if k]
+        self._row_uids = [r for r, k in zip(self._row_uids, keep_mask) if k]
+        self._n        = new_n
+        self._counts   = Counter(self._ids[:self._n].tolist()) if new_n > 0 else Counter()
+        empty_uids     = [u for u in self._uid_label if self._counts.get(u, 0) == 0]
+        for u in empty_uids:
+            self._uid_label.pop(u, None)
 
     # ------------------------------------------------------------------ #
     #  Write-behind
@@ -166,7 +217,7 @@ class PersonDatabase:
                 pass
             try:
                 self._apply(batch)
-            except Exception as exc:                       # never kill the writer
+            except Exception as exc:
                 print(f"[db] background write failed: {exc!r}")
             finally:
                 for _ in batch:
@@ -195,6 +246,12 @@ class PersonDatabase:
                 _, src, dst, label = op
                 self.table.update(where=f"id = {int(dst)}", values={"label": label})
                 self.table.update(where=f"id = {int(src)}", values={"id": int(dst), "label": label})
+            elif kind == "delete_identity":
+                _, uid = op
+                self.table.delete(f"id = {int(uid)}")
+            elif kind == "delete_row":
+                _, row_uid = op
+                self.table.delete(f"row_uid = '{row_uid}'")
         flush_adds()
 
     def _write_rows(self, recs: list[dict]) -> None:
@@ -202,8 +259,9 @@ class PersonDatabase:
             {
                 "id":        int(r["id"]),
                 "label":     r["label"],
-                "thumbnail": img_to_b64(r["thumb"]),
+                "thumbnail": r["thumb_b64"],
                 "embedding": r["emb"].astype(np.float32).tolist(),
+                "row_uid":   r["row_uid"],
             }
             for r in recs
         ]
@@ -214,6 +272,7 @@ class PersonDatabase:
                 pa.field("label",     pa.string()),
                 pa.field("thumbnail", pa.string()),
                 pa.field("embedding", pa.list_(pa.float32(), dim)),
+                pa.field("row_uid",   pa.string()),
             ])
             self.table = self.db.create_table(self.table_name, data=rows, schema=schema)
         else:
@@ -233,6 +292,27 @@ class PersonDatabase:
     def get_ui_options(self) -> list[str]:
         with self._lock:
             return sorted({l for l in self._uid_label.values() if l and l.strip()})
+
+    def list_identities(self) -> list[dict]:
+        """Returns sorted summary dicts for all identities in RAM."""
+        with self._lock:
+            return [
+                {
+                    "uid":   int(uid),
+                    "label": self._uid_label.get(uid),
+                    "count": int(self._counts.get(uid, 0)),
+                }
+                for uid in sorted(self._uid_label.keys())
+            ]
+
+    def get_identity_images(self, uid: int) -> list[tuple[str, Image.Image]]:
+        """Returns [(row_uid, PIL.Image), ...] for all stored crops of `uid`."""
+        with self._lock:
+            if self._n == 0 or uid not in self._uid_label:
+                return []
+            indices = np.flatnonzero(self._ids[:self._n] == int(uid)).tolist()
+            pairs = [(self._row_uids[i], self._thumbs[i]) for i in indices if self._thumbs[i]]
+        return [(ruid, b64_to_img(b64)) for ruid, b64 in pairs]
 
     def search(
         self,
@@ -268,7 +348,7 @@ class PersonDatabase:
             if not cand:
                 return None, None, best_sim
 
-            votes      = Counter(int(ids[i]) for i in cand)      # ties -> highest similarity first
+            votes      = Counter(int(ids[i]) for i in cand)
             winner     = votes.most_common(1)[0][0]
             winner_sim = max(float(sims[i]) for i in cand if int(ids[i]) == winner)
 
@@ -292,7 +372,7 @@ class PersonDatabase:
             if self._n == 0 or q == 0:
                 return [(None, None, None)] * q
 
-            sims = _unit(embs) @ self._embs[:self._n].T          # (Q, N)  - tiny matmul
+            sims = _unit(embs) @ self._embs[:self._n].T
             ids  = self._ids[:self._n]
             if exclude_uids:
                 sims[:, np.isin(ids, list(exclude_uids))] = -1.0
@@ -312,23 +392,32 @@ class PersonDatabase:
             return [o if o is not None else (None, None, float(best[i])) for i, o in enumerate(out)]
 
     # ------------------------------------------------------------------ #
-    #  Writes (RAM now, disk later)
+    #  Writes & Management (RAM now, disk later)
     # ------------------------------------------------------------------ #
     def create_identity(self, emb: np.ndarray, thumbnail: Image.Image) -> int:
+        thumb_b64 = img_to_b64(_shrink(thumbnail))
+        row_uid   = uuid.uuid4().hex
         with self._lock:
             uid = self._next_id_val
             self._uid_label[uid] = None
-            e = self._append_mem(uid, emb)
-            self._enqueue(("add", {"id": uid, "label": None, "emb": e, "thumb": _shrink(thumbnail)}))
+            e = self._append_mem(uid, emb, thumb_b64, row_uid)
+            self._enqueue(("add", {
+                "id": uid, "label": None, "emb": e,
+                "thumb_b64": thumb_b64, "row_uid": row_uid,
+            }))
             return uid
 
     def add_embedding(self, uid: int, emb: np.ndarray, thumbnail: Image.Image) -> None:
+        thumb_b64 = img_to_b64(_shrink(thumbnail))
+        row_uid   = uuid.uuid4().hex
         with self._lock:
             if uid not in self._uid_label:
                 return
-            e = self._append_mem(uid, emb)
-            self._enqueue(("add", {"id": uid, "label": self._uid_label[uid], "emb": e,
-                                   "thumb": _shrink(thumbnail)}))
+            e = self._append_mem(uid, emb, thumb_b64, row_uid)
+            self._enqueue(("add", {
+                "id": uid, "label": self._uid_label[uid], "emb": e,
+                "thumb_b64": thumb_b64, "row_uid": row_uid,
+            }))
 
     def assign_label_and_merge(self, source_uid: int, new_label: str) -> tuple[int, int | None]:
         """
@@ -353,3 +442,81 @@ class PersonDatabase:
             self._uid_label[keep] = label
             self._enqueue(("merge", drop, keep, label))
             return keep, drop
+
+    def rename_identity(self, uid: int, new_label: str | None) -> tuple[bool, str]:
+        """Updates or clears the label of `uid` without silently merging another identity."""
+        clean = (new_label or "").strip() or None
+        with self._lock:
+            if uid not in self._uid_label:
+                return False, f"ID {uid} does not exist."
+            if clean is not None:
+                conflict = next((u for u, l in self._uid_label.items() if l == clean and u != uid), None)
+                if conflict is not None:
+                    return (
+                        False,
+                        f"Label **'{clean}'** is already assigned to **ID {conflict}**. "
+                        "Use **Merge Identities** below to combine them.",
+                    )
+            self._uid_label[uid] = clean
+            self._enqueue(("relabel", uid, clean))
+            if clean:
+                return True, f"✓ Updated label for **ID {uid}** to **'{clean}'**."
+            return True, f"✓ Cleared label for **ID {uid}** (now unlabeled)."
+
+    def merge_identities(self, source_uid: int, target_uid: int) -> tuple[bool, str]:
+        """Merges all embeddings of `source_uid` into `target_uid`."""
+        with self._lock:
+            if source_uid not in self._uid_label or target_uid not in self._uid_label:
+                return False, "Select valid source and target identities to merge."
+            if source_uid == target_uid:
+                return False, "Cannot merge an identity into itself."
+
+            moved = int(self._counts.get(source_uid, 0))
+            final_label = self._uid_label.get(target_uid) or self._uid_label.get(source_uid)
+
+            if self._n > 0:
+                self._ids[:self._n][self._ids[:self._n] == source_uid] = target_uid
+            self._counts[target_uid] += self._counts.pop(source_uid, 0)
+            self._uid_label.pop(source_uid, None)
+            self._uid_label[target_uid] = final_label
+            self._enqueue(("merge", source_uid, target_uid, final_label))
+
+            lbl_txt = f" ('{final_label}')" if final_label else ""
+            return (
+                True,
+                f"✓ Merged **ID {source_uid}** ({moved} image(s)) into **ID {target_uid}{lbl_txt}** "
+                f"(now {self._counts[target_uid]} total).",
+            )
+
+    def delete_identity(self, uid: int) -> int:
+        """Deletes `uid` and all of its stored embeddings/thumbnails."""
+        with self._lock:
+            if uid not in self._uid_label:
+                return 0
+            removed = int(self._counts.get(uid, 0))
+            if self._n > 0:
+                keep_mask = self._ids[:self._n] != int(uid)
+                self._compact_mem(keep_mask)
+            self._uid_label.pop(uid, None)
+            self._enqueue(("delete_identity", int(uid)))
+            return removed
+
+    def delete_image(self, row_uid: str) -> tuple[bool, int | None, bool]:
+        """
+        Deletes a single stored embedding/thumbnail by `row_uid`.
+        Returns (deleted, affected_uid, identity_was_also_removed).
+        """
+        with self._lock:
+            try:
+                idx = self._row_uids.index(row_uid)
+            except ValueError:
+                return False, None, False
+
+            uid = int(self._ids[idx])
+            keep_mask = np.ones(self._n, dtype=bool)
+            keep_mask[idx] = False
+            self._compact_mem(keep_mask)
+            self._enqueue(("delete_row", row_uid))
+
+            id_removed = uid not in self._uid_label
+            return True, uid, id_removed
