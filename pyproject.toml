@@ -18,6 +18,7 @@ dependencies = [
     "pillow>=13.0.0",
     "pyarrow>=26.0.1",
     "six>=1.17.0",
+    "ultralytics>=8.4.246",
 ]
 
 [project.scripts]

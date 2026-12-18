@@ -108,7 +108,9 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         "✓ **Video processing complete.**\n\n"
         f"- Identities in this video: **{len(uid_info)}**\n"
         f"- Frames: {stats['frames']} in {stats['seconds']:.1f}s (**{stats['fps']:.1f} FPS**)\n"
-        f"- Crops embedded: {stats['embedded']} (sharp, unlabeled tracks only)\n"
+        f"- Tracks: {stats['tracks']} ({stats['tracks_labeled']} identified) · "
+        f"crops embedded: {stats['embedded']} (best crops per tracker ID)\n"
+        f"- Tracking: {stats['track_seconds']:.1f}s · rendering: {stats['render_seconds']:.1f}s\n"
         f"- Encoder: `{stats['encoder']}`\n\n"
         "New identities are being saved to the database in the background."
     )
@@ -378,7 +380,7 @@ with gr.Blocks(title="Anime Character Detector") as demo:
                             blur_thr = gr.Slider(
                                 0, 500, value=video_inference.BLUR_THRESHOLD, step=5,
                                 label="Blur threshold (Variance of Laplacian)",
-                                info="Crops below this are never embedded. Raise it if IDs are wrong; "
+                                info="Crops below this are never sent to DINOv3. Raise it if IDs are wrong; "
                                      "lower it if too many boxes stay gray.",
                             )
                         btn_run = gr.Button("Run Detection", variant="primary")

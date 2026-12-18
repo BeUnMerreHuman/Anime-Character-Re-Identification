@@ -20,6 +20,7 @@ THRESHOLD_UNCERTAIN      = 0.69
 MIN_EMBEDDINGS_UNCERTAIN = 5
 TOP_K_VOTE               = 5
 THUMB_MAX_SIDE           = 192
+MIN_CROP_SIM_DEFAULT     = 0.65
 
 
 def img_to_b64(img: Image.Image) -> str:
@@ -314,6 +315,17 @@ class PersonDatabase:
             pairs = [(self._row_uids[i], self._thumbs[i]) for i in indices if self._thumbs[i]]
         return [(ruid, b64_to_img(b64)) for ruid, b64 in pairs]
 
+    def get_max_sims(self, uid: int, embs: np.ndarray) -> np.ndarray:
+        """Per-crop max cosine similarity against all stored embeddings of `uid`."""
+        embs = _unit(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
+        with self._lock:
+            if self._n == 0 or len(embs) == 0:
+                return np.full(len(embs), -1.0, dtype=np.float32)
+            mask = self._ids[:self._n] == int(uid)
+            if not np.any(mask):
+                return np.full(len(embs), -1.0, dtype=np.float32)
+            return (embs @ self._embs[:self._n][mask].T).max(axis=1)
+
     def search(
         self,
         emb: np.ndarray,
@@ -390,6 +402,52 @@ class PersonDatabase:
                     out[i] = (uid, self._uid_label.get(uid), sim)
                     used_u.add(uid)
             return [o if o is not None else (None, None, float(best[i])) for i, o in enumerate(out)]
+
+    def match_track(
+        self,
+        embs: np.ndarray,
+        threshold: float = THRESHOLD_UNCERTAIN,
+        exclude_uids: set[int] | None = None,
+        min_crop_sim: float = MIN_CROP_SIM_DEFAULT,
+    ) -> tuple[int | None, str | None, float | None, np.ndarray | None]:
+        """
+        Matches ONE tracker ID (several crops of the same character) against the gallery.
+
+        Per stored identity: compares each query crop against the identity's L2-normalized
+        centroid (size-invariant, prevents single-linkage hub chaining), aggregates across crops
+        with the median, and requires every crop to clear `min_crop_sim`.
+
+        Returns (uid, label, score, per_crop_centroid_sims). uid is None when no identity clears
+        `threshold` and `min_crop_sim` (score is then the best median score seen, per_crop is None).
+        """
+        embs = _unit(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
+        with self._lock:
+            if self._n == 0 or len(embs) == 0:
+                return None, None, None, None
+
+            ids        = self._ids[:self._n]
+            order      = np.argsort(ids, kind="stable")
+            sorted_ids = ids[order]
+            starts     = np.flatnonzero(np.concatenate(([True], sorted_ids[1:] != sorted_ids[:-1])))
+            uid_vals   = sorted_ids[starts]
+
+            centroids = _unit(np.add.reduceat(self._embs[:self._n][order], starts, axis=0))
+            per_uid   = embs @ centroids.T                       # (M crops, U identities)
+            if exclude_uids:
+                per_uid[:, np.isin(uid_vals, list(exclude_uids))] = -1.0
+
+            score = np.median(per_uid, axis=0)                   # robust to outlier crops
+            j     = int(np.argmax(score))
+            best  = float(score[j])
+            if best < threshold:
+                return None, None, best, None
+
+            crop_sims = per_uid[:, j]
+            if float(crop_sims.min()) < min_crop_sim:
+                return None, None, best, None
+
+            uid = int(uid_vals[j])
+            return uid, self._uid_label.get(uid), best, crop_sims.copy()
 
     # ------------------------------------------------------------------ #
     #  Writes & Management (RAM now, disk later)

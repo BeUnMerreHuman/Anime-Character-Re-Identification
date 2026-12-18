@@ -1,19 +1,30 @@
 from __future__ import annotations
 
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import cv2
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageOps
+from PIL import Image
+from ultralytics import YOLO
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
-# (x / 255 - mean) / std  ==  x * (1 / (255 * std)) - mean / std   -> one fused multiply-add
 _SCALE = (1.0 / (255.0 * IMAGENET_STD)).astype(np.float32)
 _BIAS = (IMAGENET_MEAN / IMAGENET_STD).astype(np.float32)
 
 EMBED_SIZE = (448, 448)
-EMBED_PAD_COLOR = (128, 128, 128)
+EMBED_PAD_COLOR = 128
+
+# YOLO detector defaults (same values as the Colab notebook)
+DET_CONF  = 0.35
+DET_IOU   = 0.50
+DET_IMGSZ = 640
+
+_POOL = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
 
 
 # --------------------------------------------------------------------------- #
@@ -33,7 +44,7 @@ def preprocess_image(image) -> np.ndarray:
 
 
 def letterbox(rgb: np.ndarray, size: int, fill: int = 128):
-    """Aspect-preserving resize + centre pad to size x size (cv2, no PIL round-trip)."""
+    """Aspect-preserving resize + centre pad to size x size."""
     h, w = rgb.shape[:2]
     ratio = min(size / w, size / h)
     new_w, new_h = max(1, int(w * ratio)), max(1, int(h * ratio))
@@ -45,7 +56,7 @@ def letterbox(rgb: np.ndarray, size: int, fill: int = 128):
 
 
 # --------------------------------------------------------------------------- #
-#  Session creation (RTX 3060 / CUDA)
+#  ONNX session creation for the embedder (RTX 3060 / CUDA)
 # --------------------------------------------------------------------------- #
 def _make_session(path: str) -> ort.InferenceSession:
     so = ort.SessionOptions()
@@ -57,10 +68,9 @@ def _make_session(path: str) -> ort.InferenceSession:
                 "CUDAExecutionProvider",
                 {
                     "device_id": 0,
-                    # EXHAUSTIVE (the default) re-benchmarks every time the batch size
-                    # changes, which causes latency spikes with a variable crop count.
                     "cudnn_conv_algo_search": "HEURISTIC",
                     "arena_extend_strategy": "kNextPowerOfTwo",
+                    "do_copy_in_default_stream": True,
                 },
             ),
             "CPUExecutionProvider",
@@ -70,80 +80,115 @@ def _make_session(path: str) -> ort.InferenceSession:
     return ort.InferenceSession(path, sess_options=so, providers=providers)
 
 
+# --------------------------------------------------------------------------- #
+#  YOLO detector (Ultralytics)
+# --------------------------------------------------------------------------- #
+def _default_device() -> str:
+    try:
+        import torch
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+class YoloDetector:
+    """
+    Wrapper around the fine-tuned Ultralytics YOLO weights.
+
+    * `predict()`            -> plain detection for single images (image mode).
+    * `new_tracking_model()` -> a FRESH YOLO instance for `model.track(...)` (video mode).
+
+    Image detection and video tracking deliberately use separate YOLO instances: after `.track()` an
+    Ultralytics predictor keeps its tracker callbacks (so a later `.predict()` would start assigning IDs),
+    and tracker state must never leak from one video into the next one.
+    """
+
+    def __init__(self, weights: str, device: str | None = None,
+                 half: bool | None = None, imgsz: int = DET_IMGSZ) -> None:
+        if not os.path.isfile(weights):
+            raise FileNotFoundError(f"Detector weights not found: {weights}")
+        self.weights = weights
+        self.imgsz   = imgsz
+        self.device  = device or _default_device()
+        self.half    = (not self.device.startswith("cpu")) if half is None else half
+        self._model  = YOLO(weights)
+        self._lock   = threading.Lock()          # Ultralytics predictors are not thread-safe
+
+    @property
+    def infer_kwargs(self) -> dict:
+        return {"imgsz": self.imgsz, "device": self.device, "half": self.half}
+
+    def new_tracking_model(self) -> YOLO:
+        return YOLO(self.weights)
+
+    def predict(self, bgr: np.ndarray, conf: float = DET_CONF, iou: float = DET_IOU):
+        with self._lock:
+            res = self._model.predict(bgr, conf=conf, iou=iou, verbose=False, **self.infer_kwargs)[0]
+
+        b = res.boxes
+        if b is None or len(b) == 0:
+            return np.empty((0, 4), np.float32), np.array([], np.float32), np.array([], np.int64)
+
+        img_h, img_w = res.orig_shape
+        boxes  = b.xyxy.cpu().numpy().astype(np.float32)
+        scores = b.conf.cpu().numpy().astype(np.float32)
+        labels = b.cls.cpu().numpy().astype(np.int64)
+
+        boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, img_w)
+        boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, img_h)
+        ok = ((boxes[:, 2] - boxes[:, 0]) >= 2) & ((boxes[:, 3] - boxes[:, 1]) >= 2)
+        return boxes[ok], scores[ok], labels[ok]
+
+
+def run_detector(detector: YoloDetector, image, conf: float = DET_CONF, iou: float = DET_IOU):
+    """PIL image / RGB ndarray -> (boxes_xyxy [N,4], scores [N], labels [N]); boxes are clipped to the image."""
+    bgr = np.ascontiguousarray(as_rgb_array(image)[:, :, ::-1])    # Ultralytics expects BGR ndarrays
+    return detector.predict(bgr, conf, iou)
+
+
 def load_pipeline(
-    detector_onnx: str = "models/deimv2_anime.onnx",
+    detector_weights: str = "models/best.pt",
     embedder_onnx: str = "models/dino_v3.onnx",
 ):
-    """Returns (detector_session, embedder_session)."""
-    detector = _make_session(detector_onnx)
+    """Returns (YoloDetector, embedder_session)."""
+    detector = YoloDetector(detector_weights)
     embedder = _make_session(embedder_onnx)
 
-    active = detector.get_providers()[0]
-    print("Using GPU (CUDAExecutionProvider)" if active.startswith("CUDA")
-          else "CUDA not available. Using CPU. (install onnxruntime-gpu)")
+    print(f"Detector: YOLO on {detector.device} (fp16={detector.half})")
+    active = embedder.get_providers()[0]
+    print("Embedder: GPU (CUDAExecutionProvider)" if active.startswith("CUDA")
+          else "Embedder: CUDA not available. Using CPU. (install onnxruntime-gpu)")
 
-    # Warm-up: pays CUDA context / kernel-selection cost once, not on the first user request.
+    # Warm-up
     run_detector(detector, np.zeros((640, 640, 3), dtype=np.uint8))
-    run_embedder_batch(embedder, [Image.new("RGB", EMBED_SIZE)])
+    run_embedder_batch(embedder, [np.zeros((EMBED_SIZE[0], EMBED_SIZE[1], 3), dtype=np.uint8)])
     return detector, embedder
-
-
-# --------------------------------------------------------------------------- #
-#  Detector
-# --------------------------------------------------------------------------- #
-def run_detector(detector_session, image, size: int = 640, thrh: float = 0.4):
-    """
-    image: PIL image or RGB ndarray.
-    Returns (boxes_xyxy [N,4] float32 clipped to the image, scores [N], labels [N]).
-    """
-    rgb = as_rgb_array(image)
-    img_h, img_w = rgb.shape[:2]
-
-    canvas, ratio, pad_w, pad_h = letterbox(rgb, size)
-    im_data = preprocess_image(canvas)[None]
-    orig_size = np.array([[size, size]], dtype=np.int64)
-
-    labels, boxes, scores = detector_session.run(
-        output_names=None,
-        input_feed={"images": im_data, "orig_target_sizes": orig_size},
-    )
-    labels, boxes, scores = labels[0], boxes[0], scores[0]
-
-    keep = scores > thrh
-    labels, boxes, scores = labels[keep], boxes[keep], scores[keep]
-    if len(boxes) == 0:
-        return np.empty((0, 4), np.float32), np.array([], np.float32), np.array([], np.int64)
-
-    boxes = (boxes.astype(np.float32) - np.array([pad_w, pad_h, pad_w, pad_h], np.float32)) / ratio
-    boxes[:, [0, 2]] = boxes[:, [0, 2]].clip(0, img_w)
-    boxes[:, [1, 3]] = boxes[:, [1, 3]].clip(0, img_h)
-
-    ok = ((boxes[:, 2] - boxes[:, 0]) >= 2) & ((boxes[:, 3] - boxes[:, 1]) >= 2)
-    return boxes[ok], scores[ok].astype(np.float32), labels[ok]
 
 
 # --------------------------------------------------------------------------- #
 #  Embedder
 # --------------------------------------------------------------------------- #
-def _prep_crop(crop: Image.Image) -> np.ndarray:
-    # Same PIL pad as before, so new embeddings stay comparable with the ones already in the DB.
-    return preprocess_image(ImageOps.pad(crop.convert("RGB"), EMBED_SIZE, color=EMBED_PAD_COLOR))
+def _prep_crop(crop) -> np.ndarray:
+    canvas, _, _, _ = letterbox(as_rgb_array(crop), EMBED_SIZE[0], fill=EMBED_PAD_COLOR)
+    return preprocess_image(canvas)
 
 
-def run_embedder_batch(embedder_session, raw_crops: list[Image.Image], max_batch: int = 16) -> np.ndarray:
-    """List of PIL crops -> (N, D) float32 L2-normalised embeddings."""
+def run_embedder_batch(embedder_session, raw_crops: list, max_batch: int = 64) -> np.ndarray:
+    """List of RGB ndarrays or PIL crops -> (N, D) float32 L2-normalised embeddings."""
     if not raw_crops:
         return np.empty((0, 0), np.float32)
 
     input_name = embedder_session.get_inputs()[0].name
-    out = []
-    for i in range(0, len(raw_crops), max_batch):
-        batch = np.stack([_prep_crop(c) for c in raw_crops[i:i + max_batch]], axis=0)
-        out.append(embedder_session.run(None, {input_name: batch})[0])
+    prepped = list(_POOL.map(_prep_crop, raw_crops))
+
+    out = [
+        embedder_session.run(None, {input_name: np.stack(prepped[i:i + max_batch], axis=0)})[0]
+        for i in range(0, len(prepped), max_batch)
+    ]
 
     emb = np.concatenate(out, axis=0).astype(np.float32)
     return emb / np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-12)
 
 
-def run_embedder(embedder_session, raw_crop: Image.Image) -> np.ndarray:
+def run_embedder(embedder_session, raw_crop) -> np.ndarray:
     return run_embedder_batch(embedder_session, [raw_crop])[0]
