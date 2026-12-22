@@ -11,8 +11,8 @@ Video pipeline (ZeroGPU-friendly two-stage split)
                                          ▼ per-frame (TID, box) + covis                 ▼ embs + thumbs
 
     Stage 2  (main Gradio process, CPU — keeps PersonDatabase RAM state in sync & saves GPU quota)
-    consensus medoid filter → centroid matching (with covis exclusions) → DB writes →
-    reader thread → parallel box drawing → ffmpeg (libx264 / nvenc) writer thread
+    consensus medoid filter → global best-first top-k matching vs frozen DB (with covis + margin)
+    → complete-linkage clustering of unmatched tracks → deferred DB writes → parallel render
 """
 from __future__ import annotations
 
@@ -43,44 +43,48 @@ from model import (
 
 # ----------------------------- tunables ------------------------------------ #
 # tracker
-TRACKER_CFG               = "tracktrack.yaml"   # falls back to bytetrack.yaml if the file can't be found
-SCENE_CUT_THRESHOLD       = 32.0                # mean abs diff of 64x64 gray frames -> tracker reset
+TRACKER_CFG                  = "tracktrack.yaml"   # falls back to bytetrack.yaml if missing
+SCENE_CUT_THRESHOLD          = 32.0                # mean abs diff of 64x64 gray frames -> reset
 
 # crop selection (per tracker ID)
-TOP_CROPS_PER_TRACK       = 4       # crops sent to the embedder per TID (3-4 recommended)
-MIN_FRAME_GAP             = 8       # selected crops of one TID must be >= this many frames apart
-CAND_MIN_CONF             = 0.60    # detector confidence gate for a crop to be considered
-BLUR_THRESHOLD            = 50.0    # Laplacian-variance gate (UI slider overrides)
-BLUR_EVAL_SIZE            = 128
-MIN_CROP_SIDE             = 40      # px, shorter side of the crop
-SHARP_CAP                 = 400.0   # Laplacian variance at which the sharpness score saturates
-SIZE_CAP                  = 384.0   # sqrt(w*h) at which size score saturates (= Anime-Character-Embedder input size)
-W_CONF, W_SHARP, W_SIZE   = 0.45, 0.30, 0.25
+TOP_CROPS_PER_TRACK          = 4       # crops sent to the embedder per TID (3-4 recommended)
+MIN_FRAME_GAP                = 8       # selected crops of one TID must be >= this many frames apart
+CAND_MIN_CONF                = 0.60    # detector confidence gate for a crop to be considered
+BLUR_THRESHOLD               = 50.0    # Laplacian-variance gate (UI slider overrides)
+BLUR_EVAL_SIZE               = 128
+MIN_CROP_SIDE                = 40      # px, shorter side of the crop
+SHARP_CAP                    = 400.0   # Laplacian variance at which sharpness score saturates
+SIZE_CAP                     = 384.0   # sqrt(w*h) at which size score saturates
+W_CONF, W_SHARP, W_SIZE      = 0.45, 0.30, 0.25
 
 # when a TID is sent to the embedder
-ID_AFTER_FRAMES           = 60      # visible this long + full crop set -> close early
-TRACK_IDLE_FRAMES         = 60      # unseen this long -> close
+ID_AFTER_FRAMES              = 60      # visible this long + full crop set -> close early
+TRACK_IDLE_FRAMES            = 60      # unseen this long -> close
 
-# Identity matching & gallery admission thresholds (explicitly calibrated for
-# Be-Un-Merre-Human/Anime-Character-Embedder ft head 512d EMA:
-#   pos/neg mean cosine: 0.447 / 0.006 | val-transferred thr: 0.180 (bal-acc 86.47%)
-#   oracle thr: 0.198 (bal-acc 86.61%) | TAR@FAR0.001: 42.0%)
-REID_SIMILARITY_THRESHOLD = 0.230   # median crop-to-centroid match gate (val thr + 0.050)
-MIN_CROP_SIM              = 0.130   # per-crop floor vs centroid (val thr - 0.050)
-INTRA_TRACK_MIN_SIM       = 0.180   # intra-track medoid consensus gate (= val thr)
-ADD_EMB_MIN_SIM           = 0.270   # auto-enroll new crop into UID (reid thr + 0.040)
-ADD_EMB_MAX_SIM           = 0.900   # skip near-duplicate crops already in UID
-COVIS_MIN_FRAMES          = 5       # ignore transient <5-frame co-visibility glitches
-MAX_EMBS_PER_UID          = 64
-MAX_EMBED_BATCH           = 64      # fallback if no GPUProfile is supplied
-MAX_JOBS_PER_PASS         = 16      # fallback if no GPUProfile is supplied
-DEBUG_REID                = False   # set True to print per-track scores for threshold calibration
+# Identity matching & gallery admission thresholds (conservative low-FAR starting
+# points for Be-Un-Merre-Human/Anime-Character-Embedder ft head 512d EMA;
+# tune with DEBUG_REID=True on a same-show clip):
+REID_SIMILARITY_THRESHOLD    = 0.400   # median crop-to-top-k gallery match gate
+CLUSTER_SIMILARITY_THRESHOLD = 0.420   # complete-linkage gate for merging unmatched tracks
+MIN_CROP_SIM                 = 0.250   # per-crop floor vs top-k gallery / cross-track pairs
+MATCH_MARGIN                 = 0.060   # required gap between best and runner-up DB UID
+TOP_K_PER_UID                = 3       # top-k gallery crops averaged per query crop
+INTRA_TRACK_MIN_SIM          = 0.340   # intra-track medoid consensus gate (rejects ID switches)
+AUTO_ENROLL                  = False   # keep False while calibrating; never mutates existing UIDs
+MIN_PURE_INLIERS             = 3       # minimum inlier crops required before auto-enrolling
+ADD_EMB_MIN_SIM              = 0.500   # min sim for adding extra crops (new seed or auto-enroll)
+ADD_EMB_MAX_SIM              = 0.900   # skip near-duplicate crops already in UID
+COVIS_MIN_FRAMES             = 5       # ignore transient <5-frame co-visibility glitches
+MAX_EMBS_PER_UID             = 64
+MAX_EMBED_BATCH              = 64      # fallback if no GPUProfile is supplied
+MAX_JOBS_PER_PASS            = 16      # fallback if no GPUProfile is supplied
+DEBUG_REID                   = False   # set True to print per-track scores, margins & decisions
 
 # rendering
-RENDER_CHUNK              = 16      # frames drawn in parallel per chunk
-PASS1_SHARE               = 0.70    # share of the progress bar reserved for Stage 1
+RENDER_CHUNK                 = 16      # frames drawn in parallel per chunk
+PASS1_SHARE                  = 0.70    # share of the progress bar reserved for Stage 1
 
-_EPOCH_STRIDE = 1_000_000           # key = epoch * stride + tracker id  (epoch bumps on every scene cut)
+_EPOCH_STRIDE = 1_000_000              # key = epoch * stride + tracker id
 
 _PALETTE = [
     (231,  76,  60), ( 46, 204, 113), ( 52, 152, 219), (241, 196,  15),
@@ -547,90 +551,310 @@ def track_and_embed_video(
 
 
 # --------------------------------------------------------------------------- #
-#  Stage 2 (main process, CPU): identity matching + DB writes + rendering
+#  Stage 2 (main process, CPU): frozen global matching + complete-linkage
 # --------------------------------------------------------------------------- #
+def _build_symmetric_covis(covis: dict[int, dict[int, int]]) -> dict[int, set[int]]:
+    neighbors: dict[int, set[int]] = {}
+    for a, cnts in covis.items():
+        ia = int(a)
+        for b, cnt in cnts.items():
+            if cnt >= COVIS_MIN_FRAMES:
+                ib = int(b)
+                neighbors.setdefault(ia, set()).add(ib)
+                neighbors.setdefault(ib, set()).add(ia)
+    return neighbors
+
+
+def _prepare_track_items(track_results: list[dict]) -> list[dict]:
+    items: list[dict] = []
+    for rec in track_results:
+        embs = np.atleast_2d(np.asarray(rec["embs"], dtype=np.float32))
+        if len(embs) == 0:
+            continue
+        embs = embs / np.maximum(np.linalg.norm(embs, axis=-1, keepdims=True), 1e-12)
+        thumbs_b64 = rec["thumbs_b64"]
+
+        S = embs @ embs.T
+        medoid = int(np.argmax((S >= INTRA_TRACK_MIN_SIM).sum(axis=1)))
+        inliers = sorted(i for i in range(len(embs)) if float(S[medoid, i]) >= INTRA_TRACK_MIN_SIM)
+        if not inliers:
+            inliers = [medoid]
+
+        items.append({
+            "key":       int(rec["key"]),
+            "first":     int(rec["first"]),
+            "last":      int(rec["last"]),
+            "n_raw":     len(embs),
+            "n_inliers": len(inliers),
+            "is_pure":   len(inliers) == len(embs),
+            "in_embs":   embs[inliers],
+            "pils":      [b64_to_img(thumbs_b64[i]) for i in inliers],
+        })
+    return items
+
+
 def _match_and_enroll_tracks(
     track_results: list[dict],
     covis: dict[int, dict[int, int]],
     db: PersonDatabase,
 ) -> tuple[dict[int, tuple[int, str | None]], dict[int, dict]]:
+    items = _prepare_track_items(track_results)
+    if not items:
+        return {}, {}
+
+    n_tracks = len(items)
+    key_to_idx = {it["key"]: i for i, it in enumerate(items)}
+    covis_neighbors = _build_symmetric_covis(covis)
+
+    # Snapshot all track-to-DB scores against the frozen existing gallery BEFORE any writes
+    db_scores = [db.score_track(it["in_embs"], top_k_per_uid=TOP_K_PER_UID) for it in items]
+    excluded_uids: list[set[int]] = [set() for _ in range(n_tracks)]
+
+    def _evaluate_candidate(item_idx: int) -> dict | None:
+        uid_vals, scores, per_crop = db_scores[item_idx]
+        if len(uid_vals) == 0:
+            return None
+        excl = excluded_uids[item_idx]
+        if excl:
+            valid = np.flatnonzero(~np.isin(uid_vals, list(excl)))
+            if valid.size == 0:
+                return None
+        else:
+            valid = np.arange(len(uid_vals))
+
+        order = np.argsort(-scores[valid])
+        j_best = int(valid[order[0]])
+        best_uid = int(uid_vals[j_best])
+        best_score = float(scores[j_best])
+        second_uid = int(uid_vals[valid[order[1]]]) if order.size > 1 else None
+        second_score = float(scores[valid[order[1]]]) if order.size > 1 else None
+        margin = (best_score - second_score) if second_score is not None else None
+        crop_sims = per_crop[:, j_best]
+        min_crop = float(crop_sims.min())
+
+        if best_score < REID_SIMILARITY_THRESHOLD:
+            reason = "below_thr"
+        elif min_crop < MIN_CROP_SIM:
+            reason = "low_crop_sim"
+        elif margin is not None and margin < MATCH_MARGIN:
+            reason = "low_margin"
+        else:
+            reason = "ok"
+
+        return {
+            "item_idx":     item_idx,
+            "uid":          best_uid,
+            "score":        best_score,
+            "second_uid":   second_uid,
+            "second_score": second_score,
+            "margin":       margin,
+            "crop_sims":    crop_sims,
+            "min_crop":     min_crop,
+            "reason":       reason,
+        }
+
+    # Phase 1: global best-first assignment against the frozen DB
+    candidates: dict[int, dict | None] = {i: _evaluate_candidate(i) for i in range(n_tracks)}
+    phase1_log: dict[int, dict | None] = dict(candidates)
+    assigned_idx: dict[int, int] = {}
+    phase1_match: dict[int, dict] = {}
+
+    while True:
+        eligible = [
+            c for i, c in candidates.items()
+            if i not in assigned_idx and c is not None and c["reason"] == "ok"
+        ]
+        if not eligible:
+            break
+        win = max(eligible, key=lambda c: (c["score"], -c["item_idx"]))
+        i_win = win["item_idx"]
+        u_win = win["uid"]
+        assigned_idx[i_win] = u_win
+        phase1_match[i_win] = win
+        phase1_log[i_win] = win
+
+        k_win = items[i_win]["key"]
+        for nb_key in covis_neighbors.get(k_win, ()):
+            nb_idx = key_to_idx.get(nb_key)
+            if nb_idx is not None and nb_idx not in assigned_idx:
+                excluded_uids[nb_idx].add(u_win)
+                cand = _evaluate_candidate(nb_idx)
+                candidates[nb_idx] = cand
+                phase1_log[nb_idx] = cand
+
+    # Phase 2: complete-linkage clustering over unmatched tracks only (prevents chaining)
+    unmatched = [i for i in range(n_tracks) if i not in assigned_idx]
+    m = len(unmatched)
+    clusters: list[list[int]] = [[a] for a in range(m)]
+
+    if m >= 2:
+        link = np.full((m, m), -np.inf, dtype=np.float32)
+        for a in range(m):
+            ia = unmatched[a]
+            ka = items[ia]["key"]
+            ea = items[ia]["in_embs"]
+            nb_a = covis_neighbors.get(ka, set())
+            for b in range(a + 1, m):
+                ib = unmatched[b]
+                kb = items[ib]["key"]
+                if kb in nb_a:
+                    continue
+                S_ab = ea @ items[ib]["in_embs"].T
+                med_ab = float(np.median(S_ab))
+                min_ab = float(S_ab.min())
+                if med_ab >= CLUSTER_SIMILARITY_THRESHOLD and min_ab >= MIN_CROP_SIM:
+                    link[a, b] = med_ab
+                    link[b, a] = med_ab
+
+        alive = [True] * m
+        cluster_link = link.copy()
+        np.fill_diagonal(cluster_link, -np.inf)
+
+        while True:
+            flat_idx = int(np.argmax(cluster_link))
+            best_val = float(cluster_link.flat[flat_idx])
+            if not np.isfinite(best_val):
+                break
+            ci, cj = divmod(flat_idx, m)
+            if ci == cj or not alive[ci] or not alive[cj]:
+                break
+            if ci > cj:
+                ci, cj = cj, ci
+            clusters[ci].extend(clusters[cj])
+            clusters[cj] = []
+            alive[cj] = False
+            for ck in range(m):
+                if ck == ci or not alive[ck]:
+                    continue
+                new_val = min(float(cluster_link[ci, ck]), float(cluster_link[cj, ck]))
+                cluster_link[ci, ck] = new_val
+                cluster_link[ck, ci] = new_val
+            cluster_link[cj, :] = -np.inf
+            cluster_link[:, cj] = -np.inf
+
     key_info: dict[int, tuple[int, str | None]] = {}
     uid_info: dict[int, dict] = {}
-    assigned_uid: dict[int, int] = {}
 
+    def _record_uid_info(uid: int, label: str | None, thumb: Image.Image, first_frame: int) -> None:
+        info = uid_info.get(uid)
+        if info is None:
+            uid_info[uid] = {"label": label, "thumbnail": thumb, "first_frame": first_frame}
+        elif first_frame < info["first_frame"]:
+            info["first_frame"] = first_frame
+
+    # Apply all DB writes strictly after matching and clustering finish
     with db.defer_writes():
-        for rec in track_results:
-            key = int(rec["key"])
-            embs = np.atleast_2d(np.asarray(rec["embs"], dtype=np.float32))
-            embs = embs / np.maximum(np.linalg.norm(embs, axis=-1, keepdims=True), 1e-12)
-            thumbs_b64 = rec["thumbs_b64"]
-
-            S = embs @ embs.T
-            medoid = int(np.argmax((S >= INTRA_TRACK_MIN_SIM).sum(axis=1)))
-            inliers = sorted(i for i in range(len(embs)) if float(S[medoid, i]) >= INTRA_TRACK_MIN_SIM)
-            if not inliers:
-                inliers = [medoid]
-            is_pure = (len(inliers) == len(embs))
-            in_embs = embs[inliers]
-            pils = [b64_to_img(thumbs_b64[i]) for i in inliers]
-
-            neighbours = [
-                k for k, cnt in covis.get(key, {}).items() if cnt >= COVIS_MIN_FRAMES
-            ]
-            exclude = {assigned_uid[k] for k in neighbours if k in assigned_uid}
-
-            matched_uid, label, score, per_crop = db.match_track(
-                in_embs, REID_SIMILARITY_THRESHOLD, exclude, min_crop_sim=MIN_CROP_SIM
-            )
-
-            if matched_uid is None:
-                uid, label = db.create_identity(in_embs[0], pils[0]), None
-                kept = [in_embs[0]]
-                extra = (
-                    [
-                        i for i in range(1, len(in_embs))
-                        if float(in_embs[i] @ in_embs[0]) >= ADD_EMB_MIN_SIM
-                    ]
-                    if is_pure else []
-                )
-            else:
-                uid = matched_uid
-                kept = []
-                if is_pure and score is not None and score >= ADD_EMB_MIN_SIM:
-                    max_row_sims = db.get_max_sims(uid, in_embs)
-                    extra = [
-                        i for i in range(len(in_embs))
-                        if float(per_crop[i]) >= ADD_EMB_MIN_SIM
-                        and float(max_row_sims[i]) < ADD_EMB_MAX_SIM
-                    ]
-                else:
-                    extra = []
-
+        # Commit Phase 1 matches (existing UIDs are untouched unless AUTO_ENROLL is True)
+        for i in sorted(assigned_idx.keys()):
+            it = items[i]
+            win = phase1_match[i]
+            uid = assigned_idx[i]
+            label = db.get_label(uid)
             added = 0
-            for i in extra:
-                if db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
-                    break
-                if kept and max(float(in_embs[i] @ k) for k in kept) >= ADD_EMB_MAX_SIM:
-                    continue
-                db.add_embedding(uid, in_embs[i], pils[i])
-                kept.append(in_embs[i])
-                added += 1
+
+            if (
+                AUTO_ENROLL
+                and it["is_pure"]
+                and it["n_inliers"] >= MIN_PURE_INLIERS
+                and win["score"] >= ADD_EMB_MIN_SIM
+            ):
+                max_row_sims = db.get_max_sims(uid, it["in_embs"])
+                kept: list[np.ndarray] = []
+                for j in range(it["n_inliers"]):
+                    if db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
+                        break
+                    if float(win["crop_sims"][j]) < ADD_EMB_MIN_SIM:
+                        continue
+                    if float(max_row_sims[j]) >= ADD_EMB_MAX_SIM:
+                        continue
+                    if kept and max(float(it["in_embs"][j] @ k) for k in kept) >= ADD_EMB_MAX_SIM:
+                        continue
+                    db.add_embedding(uid, it["in_embs"][j], it["pils"][j])
+                    kept.append(it["in_embs"][j])
+                    added += 1
+
+            key_info[it["key"]] = (uid, label)
+            _record_uid_info(uid, label, it["pils"][0], it["first"])
 
             if DEBUG_REID:
-                sc_s = f"{score:.3f}" if score is not None else "n/a"
-                pc_s = f"[{per_crop.min():.3f}..{per_crop.max():.3f}]" if per_crop is not None else "n/a"
+                pc = win["crop_sims"]
+                m_s = f"{win['margin']:.3f}" if win["margin"] is not None else "n/a"
                 print(
-                    f"[reid] key={key} inliers={len(inliers)}/{len(embs)} pure={is_pure} "
-                    f"matched={matched_uid} -> uid={uid} score={sc_s} per_crop={pc_s} "
-                    f"thr={REID_SIMILARITY_THRESHOLD:.3f}/{MIN_CROP_SIM:.3f} "
-                    f"excl={sorted(exclude)} added={added}"
+                    f"[reid:p1] key={it['key']} inliers={it['n_inliers']}/{it['n_raw']} "
+                    f"pure={it['is_pure']} -> uid={uid} score={win['score']:.3f} margin={m_s} "
+                    f"per_crop=[{pc.min():.3f}..{pc.max():.3f}] "
+                    f"excl={sorted(excluded_uids[i])} added={added}"
                 )
 
-            assigned_uid[key] = uid
-            key_info[key] = (uid, label)
-            uid_info.setdefault(
-                uid, {"label": label, "thumbnail": pils[0], "first_frame": rec["first"]}
+        # Create one new UID per unmatched complete-linkage cluster
+        for grp in clusters:
+            if not grp:
+                continue
+            members = [unmatched[a] for a in grp]
+            seed_idx = max(
+                members,
+                key=lambda i: (int(items[i]["is_pure"]), items[i]["n_inliers"], -items[i]["first"]),
             )
+            seed = items[seed_idx]
+            seed_emb = seed["in_embs"][0]
+            uid = db.create_identity(seed_emb, seed["pils"][0])
+            kept = [seed_emb]
+            added = 0
+
+            # Optionally store additional high-agreement crops from the same pure seed track
+            if seed["is_pure"]:
+                for j in range(1, seed["n_inliers"]):
+                    if db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
+                        break
+                    emb_j = seed["in_embs"][j]
+                    if float(emb_j @ seed_emb) < ADD_EMB_MIN_SIM:
+                        continue
+                    if max(float(emb_j @ k) for k in kept) >= ADD_EMB_MAX_SIM:
+                        continue
+                    db.add_embedding(uid, emb_j, seed["pils"][j])
+                    kept.append(emb_j)
+                    added += 1
+
+            # Enroll secondary cluster tracks only when AUTO_ENROLL is explicitly enabled
+            if AUTO_ENROLL:
+                for mi in members:
+                    if mi == seed_idx:
+                        continue
+                    it = items[mi]
+                    if not it["is_pure"] or it["n_inliers"] < MIN_PURE_INLIERS:
+                        continue
+                    for j in range(it["n_inliers"]):
+                        if db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
+                            break
+                        emb_j = it["in_embs"][j]
+                        if float(emb_j @ seed_emb) < ADD_EMB_MIN_SIM:
+                            continue
+                        if max(float(emb_j @ k) for k in kept) >= ADD_EMB_MAX_SIM:
+                            continue
+                        db.add_embedding(uid, emb_j, it["pils"][j])
+                        kept.append(emb_j)
+                        added += 1
+
+            for mi in members:
+                it = items[mi]
+                key_info[it["key"]] = (uid, None)
+                _record_uid_info(uid, None, seed["pils"][0], it["first"])
+
+            if DEBUG_REID:
+                member_keys = [items[mi]["key"] for mi in members]
+                cand = phase1_log.get(seed_idx)
+                if cand is None:
+                    p1_s = "no_db_candidates"
+                else:
+                    m_s = f"{cand['margin']:.3f}" if cand["margin"] is not None else "n/a"
+                    p1_s = (
+                        f"best_uid={cand['uid']} score={cand['score']:.3f} "
+                        f"margin={m_s} min_crop={cand['min_crop']:.3f} reason={cand['reason']}"
+                    )
+                print(
+                    f"[reid:p2] cluster={member_keys} seed={seed['key']} "
+                    f"pure={seed['is_pure']} -> new uid={uid} seed_extra={added} | p1=({p1_s})"
+                )
 
     return key_info, uid_info
 
@@ -729,21 +953,25 @@ def identify_and_render_video(
     elapsed = track_seconds + render_seconds
 
     stats = {
-        "frames":         frames,
-        "seconds":        elapsed,
-        "fps":            frames / elapsed if elapsed > 0 else 0.0,
-        "track_seconds":  track_seconds,
-        "render_seconds": render_seconds,
-        "tracks":         int(gpu_payload["all_track_count"]),
-        "tracks_labeled": len(key_info),
-        "embedded":       int(gpu_payload["n_embedded"]),
-        "encoder":        encoder,
-        "gpu":            gpu_payload["gpu_info"],
-        "embedder":       gpu_payload["embedder_runtime"],
-        "embedder_dim":   gpu_payload.get("embedder_dim"),
-        "reid_threshold": REID_SIMILARITY_THRESHOLD,
-        "min_crop_sim":   MIN_CROP_SIM,
-        "embed_batch":    int(gpu_payload["embed_batch"]),
+        "frames":            frames,
+        "seconds":           elapsed,
+        "fps":               frames / elapsed if elapsed > 0 else 0.0,
+        "track_seconds":     track_seconds,
+        "render_seconds":    render_seconds,
+        "tracks":            int(gpu_payload["all_track_count"]),
+        "tracks_labeled":    len(key_info),
+        "embedded":          int(gpu_payload["n_embedded"]),
+        "encoder":           encoder,
+        "gpu":               gpu_payload["gpu_info"],
+        "embedder":          gpu_payload["embedder_runtime"],
+        "embedder_dim":      gpu_payload.get("embedder_dim"),
+        "reid_threshold":    REID_SIMILARITY_THRESHOLD,
+        "cluster_threshold": CLUSTER_SIMILARITY_THRESHOLD,
+        "min_crop_sim":      MIN_CROP_SIM,
+        "match_margin":      MATCH_MARGIN,
+        "top_k_per_uid":     TOP_K_PER_UID,
+        "auto_enroll":       AUTO_ENROLL,
+        "embed_batch":       int(gpu_payload["embed_batch"]),
     }
     if progress_callback:
         progress_callback(1.0, "Done")

@@ -20,14 +20,17 @@ EMBED_DIM          = 512
 DEFAULT_TABLE_NAME = "identities"
 DEFAULT_MODEL_ID   = "Be-Un-Merre-Human/Anime-Character-Embedder"
 
-# Explicitly calibrated from ft head 512d (EMA) test metrics:
+# Conservative low-FAR starting points informed by ft head 512d (EMA) test metrics:
 #   R@1 91.39 | mAP@R 60.74 | AUC 93.47 | TAR@FAR0.001 42.0
-#   pos/neg mean cosine: 0.447 / 0.006 | val-transferred thr: 0.180 (bal-acc 86.47%)
-#   oracle thr: 0.198 (bal-acc 86.61%)
-THRESHOLD_CONFIDENT      = 0.260  # immediate single-crop match (val thr + 0.080)
-THRESHOLD_UNCERTAIN      = 0.180  # voting floor (= val-transferred bal-acc thr)
-MIN_CROP_SIM             = 0.130  # per-crop floor vs centroid (val thr - 0.050)
+#   pos/neg mean cosine: 0.447 / 0.006 | bal-acc thr: 0.180 (too loose for open-set 1:N)
+# Tune these against your validation FAR=0.001 cutoff or same-show DEBUG_REID logs.
+THRESHOLD_CONFIDENT      = 0.420  # single-crop confident match
+THRESHOLD_UNCERTAIN      = 0.340  # voting floor in uncertain zone
+MIN_CROP_SIM             = 0.250  # per-crop floor vs top-k gallery similarity
+MATCH_MARGIN             = 0.060  # required gap between best and runner-up UID
+TOP_K_PER_UID            = 3      # top-k gallery crops averaged per query crop (no centroid inflation)
 MIN_EMBEDDINGS_UNCERTAIN = 5
+MIN_VOTES_UNCERTAIN      = 3      # minimum votes in top-K required for uncertain match
 TOP_K_VOTE               = 5
 THUMB_MAX_SIDE           = 192
 
@@ -77,6 +80,8 @@ class PersonDatabase:
         self.threshold_confident = THRESHOLD_CONFIDENT
         self.threshold_uncertain = THRESHOLD_UNCERTAIN
         self.min_crop_sim        = MIN_CROP_SIM
+        self.min_margin          = MATCH_MARGIN
+        self.top_k_per_uid       = TOP_K_PER_UID
 
         # ---- in-memory working copy ----
         self._lock        = threading.RLock()
@@ -226,6 +231,43 @@ class PersonDatabase:
         empty_uids     = [u for u in self._uid_label if self._counts.get(u, 0) == 0]
         for u in empty_uids:
             self._uid_label.pop(u, None)
+
+    def _score_track_unlocked(
+        self,
+        q_embs: np.ndarray,
+        top_k_per_uid: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Scores query crops (Q, D) against every stored UID using the mean of the
+        top-k closest stored crops per UID (no L2-normalised centroid inflation).
+
+        Returns:
+            uid_vals:      (U,) int32 sorted unique UIDs
+            median_scores: (U,) float32 median across query crops per UID
+            per_uid:       (Q, U) float32 top-k mean similarity per crop & UID
+        """
+        k_req = max(1, int(self.top_k_per_uid if top_k_per_uid is None else top_k_per_uid))
+        sims = q_embs @ self._embs[:self._n].T
+        ids = self._ids[:self._n]
+        uid_vals = np.unique(ids)
+        per_uid = np.empty((len(q_embs), len(uid_vals)), dtype=np.float32)
+
+        for j, u in enumerate(uid_vals):
+            cols = sims[:, ids == u]
+            n_cols = cols.shape[1]
+            k = min(k_req, n_cols)
+            if n_cols == 1:
+                per_uid[:, j] = cols[:, 0]
+            elif k == 1:
+                per_uid[:, j] = cols.max(axis=1)
+            elif k == n_cols:
+                per_uid[:, j] = cols.mean(axis=1)
+            else:
+                topk = np.partition(cols, -k, axis=1)[:, -k:]
+                per_uid[:, j] = topk.mean(axis=1)
+
+        median_scores = np.median(per_uid, axis=0).astype(np.float32)
+        return uid_vals, median_scores, per_uid
 
     # ------------------------------------------------------------------ #
     #  Write-behind
@@ -384,7 +426,7 @@ class PersonDatabase:
         emb: np.ndarray,
         exclude_uids: set[int] | list[int] | None = None,
     ) -> tuple[int | None, str | None, float | None]:
-        """Single-query search with the confident / uncertain-vote logic (image mode)."""
+        """Single-query search with strict confident / majority-vote uncertain + margin checks."""
         q_emb = self._validate_emb_dim(emb)
         with self._lock:
             if self._n == 0:
@@ -392,37 +434,58 @@ class PersonDatabase:
 
             thr_conf = self.threshold_confident
             thr_unc  = self.threshold_uncertain
+            margin   = self.min_margin
 
             sims = self._embs[:self._n] @ q_emb
             ids  = self._ids[:self._n]
             if exclude_uids:
                 sims = np.where(np.isin(ids, list(exclude_uids)), -np.inf, sims)
 
-            k   = min(TOP_K_VOTE, sims.size)
-            top = np.argpartition(-sims, k - 1)[:k]
-            top = top[np.argsort(-sims[top])]
-            top = top[np.isfinite(sims[top])]
-            if top.size == 0:
+            valid_idx = np.flatnonzero(np.isfinite(sims))
+            if valid_idx.size == 0:
                 return None, None, None
 
-            best_sim = float(sims[top[0]])
-            best_uid = int(ids[top[0]])
+            valid_ids = ids[valid_idx]
+            valid_sims = sims[valid_idx]
+            uid_vals, inv = np.unique(valid_ids, return_inverse=True)
+            uid_best = np.full(len(uid_vals), -np.inf, dtype=np.float32)
+            np.maximum.at(uid_best, inv, valid_sims)
+
+            order = np.argsort(-uid_best)
+            best_uid = int(uid_vals[order[0]])
+            best_sim = float(uid_best[order[0]])
+            second_sim = float(uid_best[order[1]]) if len(order) > 1 else None
 
             if best_sim >= thr_conf:
+                if second_sim is not None and (best_sim - second_sim) < margin:
+                    return None, None, best_sim
                 return best_uid, self._uid_label.get(best_uid), best_sim
             if best_sim < thr_unc:
                 return None, None, best_sim
 
-            cand = [i for i in top if sims[i] >= thr_unc]
+            k   = min(TOP_K_VOTE, sims.size)
+            top = np.argpartition(-sims, k - 1)[:k]
+            top = top[np.argsort(-sims[top])]
+            cand = [i for i in top if np.isfinite(sims[i]) and sims[i] >= thr_unc]
             if not cand:
                 return None, None, best_sim
 
-            votes      = Counter(int(ids[i]) for i in cand)
-            winner     = votes.most_common(1)[0][0]
-            winner_sim = max(float(sims[i]) for i in cand if int(ids[i]) == winner)
+            votes = Counter(int(ids[i]) for i in cand)
+            top_votes = votes.most_common(2)
+            winner, win_votes = top_votes[0]
+            runner_votes = top_votes[1][1] if len(top_votes) > 1 else 0
 
+            if win_votes < MIN_VOTES_UNCERTAIN or win_votes <= runner_votes:
+                return None, None, best_sim
             if self._counts[winner] < MIN_EMBEDDINGS_UNCERTAIN:
                 return None, None, best_sim
+
+            winner_pos = int(np.searchsorted(uid_vals, winner))
+            winner_sim = float(uid_best[winner_pos])
+            other_best = float(np.delete(uid_best, winner_pos).max()) if len(uid_vals) > 1 else None
+            if other_best is not None and (winner_sim - other_best) < margin:
+                return None, None, best_sim
+
             return winner, self._uid_label.get(winner), winner_sim
 
     def match_batch(
@@ -430,10 +493,11 @@ class PersonDatabase:
         embs: np.ndarray,
         threshold: float | None = None,
         exclude_uids: set[int] | None = None,
+        min_margin: float | None = None,
     ) -> list[tuple[int | None, str | None, float | None]]:
         """
-        Batched matching with a one-to-one constraint (a UID can be given to at most one query,
-        and never to a UID in `exclude_uids`).
+        Batched matching with a one-to-one constraint and runner-up margin gating
+        (a UID can be given to at most one query, and never to a UID in `exclude_uids`).
         """
         q = len(embs)
         if q == 0:
@@ -443,25 +507,78 @@ class PersonDatabase:
             if self._n == 0:
                 return [(None, None, None)] * q
 
-            thr = self.threshold_uncertain if threshold is None else float(threshold)
+            thr = self.threshold_confident if threshold is None else float(threshold)
+            margin = self.min_margin if min_margin is None else float(min_margin)
+
             sims = q_embs @ self._embs[:self._n].T
             ids  = self._ids[:self._n]
             if exclude_uids:
-                sims[:, np.isin(ids, list(exclude_uids))] = -1.0
-            best = sims.max(axis=1)
+                sims[:, np.isin(ids, list(exclude_uids))] = -np.inf
 
-            qi, ri = np.nonzero(sims >= thr)
-            pairs  = sorted(
-                zip(sims[qi, ri].tolist(), qi.tolist(), ids[ri].tolist()), reverse=True
+            uid_vals = np.unique(ids)
+            per_uid = np.full((q, len(uid_vals)), -np.inf, dtype=np.float32)
+            for j, u in enumerate(uid_vals):
+                per_uid[:, j] = sims[:, ids == u].max(axis=1)
+
+            best = per_uid.max(axis=1)
+            ambiguous = np.zeros(q, dtype=bool)
+            if margin > 0.0 and len(uid_vals) > 1:
+                top2 = np.partition(per_uid, -2, axis=1)[:, -2:]
+                ambiguous = np.isfinite(top2[:, 0]) & ((top2[:, 1] - top2[:, 0]) < margin)
+
+            valid = per_uid >= thr
+            if np.any(ambiguous):
+                valid[ambiguous, :] = False
+
+            qi, uj = np.nonzero(valid)
+            pairs = sorted(
+                zip(per_uid[qi, uj].tolist(), qi.tolist(), uid_vals[uj].tolist()),
+                reverse=True,
             )
 
             out: list = [None] * q
             used_u: set[int] = set()
             for sim, i, uid in pairs:
+                uid = int(uid)
                 if out[i] is None and uid not in used_u:
-                    out[i] = (uid, self._uid_label.get(uid), sim)
+                    out[i] = (uid, self._uid_label.get(uid), float(sim))
                     used_u.add(uid)
-            return [o if o is not None else (None, None, float(best[i])) for i, o in enumerate(out)]
+            return [
+                o if o is not None else (None, None, float(best[i]) if np.isfinite(best[i]) else None)
+                for i, o in enumerate(out)
+            ]
+
+    def score_track(
+        self,
+        embs: np.ndarray,
+        exclude_uids: set[int] | None = None,
+        top_k_per_uid: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Scores ONE track (several crops of the same character) against the current frozen
+        gallery using top-k crop-to-gallery similarity (no L2-normalised centroid inflation).
+        """
+        if len(embs) == 0:
+            return (
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.float32),
+                np.empty((0, 0), dtype=np.float32),
+            )
+        q_embs = self._validate_emb_dim(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
+        with self._lock:
+            if self._n == 0:
+                return (
+                    np.empty(0, dtype=np.int32),
+                    np.empty(0, dtype=np.float32),
+                    np.empty((len(q_embs), 0), dtype=np.float32),
+                )
+            uid_vals, median_scores, per_uid = self._score_track_unlocked(q_embs, top_k_per_uid)
+            if exclude_uids:
+                keep = ~np.isin(uid_vals, list(exclude_uids))
+                uid_vals = uid_vals[keep]
+                median_scores = median_scores[keep]
+                per_uid = per_uid[:, keep]
+            return uid_vals.copy(), median_scores.copy(), per_uid.copy()
 
     def match_track(
         self,
@@ -469,10 +586,13 @@ class PersonDatabase:
         threshold: float | None = None,
         exclude_uids: set[int] | None = None,
         min_crop_sim: float | None = None,
+        min_margin: float | None = None,
+        top_k_per_uid: int | None = None,
     ) -> tuple[int | None, str | None, float | None, np.ndarray | None]:
         """
         Matches ONE tracker ID (several crops of the same character) against the gallery
-        using L2-normalised per-identity centroids and median aggregation across crops.
+        using top-k crop-to-gallery cosine similarity, median aggregation across query crops,
+        per-crop floor, and runner-up margin gating.
         """
         if len(embs) == 0:
             return None, None, None, None
@@ -481,31 +601,34 @@ class PersonDatabase:
             if self._n == 0:
                 return None, None, None, None
 
-            thr = self.threshold_uncertain if threshold is None else float(threshold)
+            thr = self.threshold_confident if threshold is None else float(threshold)
             crop_floor = self.min_crop_sim if min_crop_sim is None else float(min_crop_sim)
+            margin = self.min_margin if min_margin is None else float(min_margin)
 
-            ids        = self._ids[:self._n]
-            order      = np.argsort(ids, kind="stable")
-            sorted_ids = ids[order]
-            starts     = np.flatnonzero(np.concatenate(([True], sorted_ids[1:] != sorted_ids[:-1])))
-            uid_vals   = sorted_ids[starts]
-
-            centroids = _unit(np.add.reduceat(self._embs[:self._n][order], starts, axis=0))
-            per_uid   = q_embs @ centroids.T
+            uid_vals, scores, per_uid = self._score_track_unlocked(q_embs, top_k_per_uid)
             if exclude_uids:
-                per_uid[:, np.isin(uid_vals, list(exclude_uids))] = -1.0
+                valid = np.flatnonzero(~np.isin(uid_vals, list(exclude_uids)))
+                if valid.size == 0:
+                    return None, None, None, None
+            else:
+                valid = np.arange(len(uid_vals))
 
-            score = np.median(per_uid, axis=0)
-            j     = int(np.argmax(score))
-            best  = float(score[j])
+            order = np.argsort(-scores[valid])
+            j_best = int(valid[order[0]])
+            best = float(scores[j_best])
             if best < thr:
                 return None, None, best, None
 
-            crop_sims = per_uid[:, j]
+            if order.size > 1:
+                second = float(scores[valid[order[1]]])
+                if (best - second) < margin:
+                    return None, None, best, None
+
+            crop_sims = per_uid[:, j_best]
             if float(crop_sims.min()) < crop_floor:
                 return None, None, best, None
 
-            uid = int(uid_vals[j])
+            uid = int(uid_vals[j_best])
             return uid, self._uid_label.get(uid), best, crop_sims.copy()
 
     # ------------------------------------------------------------------ #
