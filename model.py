@@ -440,8 +440,33 @@ def _make_embedder(path: str, profile: GPUProfile) -> EmbedderSession:
                 )
             return F.normalize(self.head(torch.cat([cls_tok, patch_mean], dim=1)), p=2, dim=1)
 
+    def _remap_backbone_state_dict(src: dict, target_keys: set[str]) -> tuple[dict, int]:
+        p1 = "backbone.base_model.model."
+        p2 = "backbone.base_model.model.model."
+        out, count = {}, 0
+        for k, v in src.items():
+            if k in target_keys:
+                out[k] = v
+            elif k.startswith(p1) and (alt := p2 + k[len(p1):]) in target_keys:
+                out[alt] = v
+                count += 1
+            elif k.startswith(p2) and (alt := p1 + k[len(p2):]) in target_keys:
+                out[alt] = v
+                count += 1
+            else:
+                out[k] = v
+        return out, count
+
     model = _AnimeEmbedder()
-    model.load_state_dict(state_dict, strict=True)
+    remapped_sd, n_remapped = _remap_backbone_state_dict(
+    state_dict, set(model.state_dict().keys())
+    )
+    if n_remapped:
+        print(
+            f"[embedder] Remapped {n_remapped} backbone key(s) to match installed transformers layout.",
+            flush=True,
+        )
+    model.load_state_dict(remapped_sd, strict=True)
     model.eval()
 
     # Bake LoRA adapters into base linear layers to remove runtime adapter overhead
