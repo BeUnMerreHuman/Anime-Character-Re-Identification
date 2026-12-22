@@ -1,26 +1,18 @@
 """
-Video pipeline
-==============
+Video pipeline (ZeroGPU-friendly two-stage split)
+=================================================
 
-    Pass 1  (tracking + identification, runs as three overlapping threads)
-    ┌────────────┐   frames   ┌───────────────────────────────┐  best crops  ┌──────────────────────────┐
-    │ reader     │──────────▶ │ YOLO + tracker (GPU, ordered) │────────────▶ │ identity worker          │
-    │ (decode)   │            │ + per-TID crop scoring        │  per TID     │ DINOv3 batch → DB match  │
-    └────────────┘            └───────────────────────────────┘              └──────────────────────────┘
-                                         │ per-frame (TID, box)                      │ TID → UID
-                                         ▼                                           ▼
-    Pass 2  (render): reader thread → parallel box drawing (thread pool) → ffmpeg/NVENC writer thread
+    Stage 1  (inside @spaces.GPU — pure GPU, zero DB access, zero background worker threads)
+    ┌────────────┐   frames   ┌───────────────────────────────┐  batched crops  ┌──────────────┐
+    │ reader     │──────────▶ │ YOLO + tracker (GPU, ordered) │───────────────▶ │ DINOv3 batch │
+    │ (decode)   │            │ + per-TID crop scoring        │  on flush       │ (VRAM-scaled)│
+    └────────────┘            └───────────────────────────────┘                 └──────────────┘
+                                         │                                             │
+                                         ▼ per-frame (TID, box) + covis                ▼ embs + small JPEG thumbs
 
-For every tracker ID (TID) the best few crops (detector confidence, ROI sharpness and a capped
-sqrt(area) size score) are embedded together by DINOv3, consensus-filtered to remove ID-switched
-outliers, and matched against identity centroids in the database as ONE query:
-
-    TID1 → no match            → new UID1
-    TID2 → no match            → new UID2
-    TID3 → matches UID2 (≥ thr) → UID2
-
-Because the TID → UID map is complete before pass 2, every frame of a track (including the frames
-BEFORE it was identified) is drawn with the right ID / label.
+    Stage 2  (main Gradio process, CPU — keeps PersonDatabase RAM state in sync & saves GPU quota)
+    consensus medoid filter → centroid matching (with covis exclusions) → DB writes →
+    reader thread → parallel box drawing → ffmpeg (libx264 / nvenc) writer thread
 """
 from __future__ import annotations
 
@@ -39,8 +31,16 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from database import PersonDatabase
-from model import DET_CONF, DET_IOU, YoloDetector, run_embedder_batch
+from database import PersonDatabase, _shrink, b64_to_img, img_to_b64
+from model import (
+    DET_CONF,
+    DET_IOU,
+    GPUProfile,
+    YoloDetector,
+    detect_gpu_profile,
+    get_embedder_session,
+    run_embedder_batch,
+)
 
 # ----------------------------- tunables ------------------------------------ #
 # tracker
@@ -59,8 +59,8 @@ SIZE_CAP                  = 448.0   # sqrt(w*h) at which the size score saturate
 W_CONF, W_SHARP, W_SIZE   = 0.45, 0.30, 0.25   # prioritize detector confidence over raw edge sharpness
 
 # when a TID is sent to DINOv3
-ID_AFTER_FRAMES           = 60      # a TID that has been visible this long (and has a full crop set) is identified early
-TRACK_IDLE_FRAMES         = 60      # a TID unseen this long is considered finished and is identified
+ID_AFTER_FRAMES           = 60      # visible this long + full crop set -> close early
+TRACK_IDLE_FRAMES         = 60      # unseen this long -> close
 
 # identity matching & gallery admission
 REID_SIMILARITY_THRESHOLD = 0.76    # centroid median threshold to assign an existing UID
@@ -70,15 +70,14 @@ ADD_EMB_MIN_SIM           = 0.80    # write floor (strictly > match thr so borde
 ADD_EMB_MAX_SIM           = 0.93    # write ceiling (skip near-duplicate viewpoints)
 COVIS_MIN_FRAMES          = 5       # ignore transient <5-frame co-visibility glitches
 MAX_EMBS_PER_UID          = 64
-MAX_EMBED_BATCH           = 64      # crops sent to DINOv3 per GPU pass
-MAX_JOBS_PER_PASS         = 16      # TIDs the identity worker groups into one DINOv3 call
+MAX_EMBED_BATCH           = 64      # fallback if no GPUProfile is supplied
+MAX_JOBS_PER_PASS         = 16      # fallback if no GPUProfile is supplied
 DEBUG_REID                = False   # set True to print per-track scores for threshold calibration
 
 # rendering
 RENDER_CHUNK              = 16      # frames drawn in parallel per chunk
-PASS1_SHARE               = 0.70    # share of the progress bar used by pass 1
+PASS1_SHARE               = 0.70    # share of the progress bar reserved for Stage 1
 
-_VIDEO_POOL   = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
 _EPOCH_STRIDE = 1_000_000           # key = epoch * stride + tracker id  (epoch bumps on every scene cut)
 
 _PALETTE = [
@@ -89,6 +88,33 @@ _PALETTE = [
 ]
 _UNLABELED_COLOR = (170, 170, 170)
 
+# Fork-safe thread pool for Pass 2 drawing
+_VIDEO_POOL: ThreadPoolExecutor | None = None
+_VIDEO_POOL_PID: int | None = None
+_VIDEO_POOL_LOCK = threading.Lock()
+
+
+def _reset_video_pool() -> None:
+    global _VIDEO_POOL, _VIDEO_POOL_PID, _VIDEO_POOL_LOCK
+    _VIDEO_POOL = None
+    _VIDEO_POOL_PID = None
+    _VIDEO_POOL_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_video_pool)
+
+
+def _get_video_pool() -> ThreadPoolExecutor:
+    global _VIDEO_POOL, _VIDEO_POOL_PID
+    pid = os.getpid()
+    if _VIDEO_POOL is None or _VIDEO_POOL_PID != pid:
+        with _VIDEO_POOL_LOCK:
+            if _VIDEO_POOL is None or _VIDEO_POOL_PID != pid:
+                _VIDEO_POOL = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+                _VIDEO_POOL_PID = pid
+    return _VIDEO_POOL
+
 
 def get_colour_for_id(uid: int) -> tuple[int, int, int]:
     return _PALETTE[(uid - 1) % len(_PALETTE)]
@@ -97,6 +123,19 @@ def get_colour_for_id(uid: int) -> tuple[int, int, int]:
 def _build_output_path(input_path: str) -> str:
     base, _ = os.path.splitext(input_path)
     return f"{base}_output.mp4"
+
+
+def estimate_gpu_seconds(input_path: str) -> float:
+    """Conservative Stage-1 GPU time estimate for @spaces.GPU(duration=...)."""
+    cap = cv2.VideoCapture(input_path)
+    if not cap.isOpened():
+        return 60.0
+    try:
+        frames = max(0.0, float(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+    finally:
+        cap.release()
+    # ~25s cold start/ORT init + conservative ~15 FPS tracking
+    return 25.0 + (frames / 15.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -126,22 +165,19 @@ class _Cand:
 
 
 class _Track:
-    """Everything we know about one tracker ID."""
-    __slots__ = ("key", "first", "last", "seen", "cands", "closed", "uid", "label")
+    """Everything tracked on GPU for one tracker ID."""
+    __slots__ = ("key", "first", "last", "seen", "cands", "closed")
 
     def __init__(self, key: int, first: int) -> None:
         self.key, self.first, self.last, self.seen = key, first, first, 0
         self.cands: list[_Cand] = []
-        self.closed = False                 # True once its crops were handed to the identity worker
-        self.uid: int | None = None
-        self.label: str | None = None
+        self.closed = False
 
 
 def _slot(cands: list[_Cand], score: float, frame: int) -> int | None:
     """
     Where a new candidate would go in the top-K list (None = reject).
-    Candidates closer than MIN_FRAME_GAP frames compete for the same slot, so the K crops
-    come from different moments of the track instead of K neighbouring frames.
+    Candidates closer than MIN_FRAME_GAP frames compete for the same slot.
     """
     for i, o in enumerate(cands):
         if abs(o.frame - frame) < MIN_FRAME_GAP:
@@ -153,159 +189,7 @@ def _slot(cands: list[_Cand], score: float, frame: int) -> int | None:
 
 
 # --------------------------------------------------------------------------- #
-#  Identity worker: DINOv3 embedding + DB matching, runs beside the tracker
-# --------------------------------------------------------------------------- #
-class _IdentityWorker:
-    """
-    Receives (track, crops) jobs, embeds the crops of several tracks in one DINOv3 pass, filters
-    each track to its self-consistent consensus cluster, then maps each TID to a UID:
-    match_track() against identity centroids; no match -> create a new identity.
-    A UID already given to a track that co-occurred for >= COVIS_MIN_FRAMES is excluded.
-    """
-
-    def __init__(self, embedder, db: PersonDatabase, tracks: dict[int, _Track],
-                 covis: dict[int, dict[int, int]], lock: threading.Lock) -> None:
-        self.embedder, self.db = embedder, db
-        self.tracks, self.covis, self.lock = tracks, covis, lock
-        self.q: queue.Queue = queue.Queue()
-        self.uid_info: dict[int, dict] = {}
-        self.n_embedded = 0
-        self.error: Exception | None = None
-        self._t = threading.Thread(target=self._run, name="video-identity", daemon=True)
-
-    def start(self) -> None:
-        self._t.start()
-
-    def submit(self, st: _Track, crops: list[np.ndarray]) -> None:
-        self.q.put((st, crops))
-
-    def finish(self) -> None:
-        self.q.put(None)
-        self._t.join()
-
-    def _run(self) -> None:
-        done = False
-        while not done:
-            item = self.q.get()
-            if item is None:
-                break
-            jobs = [item]
-            while len(jobs) < MAX_JOBS_PER_PASS:
-                try:
-                    nxt = self.q.get_nowait()
-                except queue.Empty:
-                    break
-                if nxt is None:
-                    done = True
-                    break
-                jobs.append(nxt)
-            try:
-                self._process(jobs)
-            except Exception as exc:                       # keep draining; surfaced after pass 1
-                self.error = self.error or exc
-
-    def _process(self, jobs: list[tuple[_Track, list[np.ndarray]]]) -> None:
-        all_crops, spans = [], []
-        for _, crops in jobs:
-            spans.append((len(all_crops), len(crops)))
-            all_crops.extend(crops)
-
-        embs = run_embedder_batch(self.embedder, all_crops, max_batch=MAX_EMBED_BATCH)
-        self.n_embedded += len(all_crops)
-
-        for (st, crops), (s, n) in zip(jobs, spans):
-            self._identify(st, embs[s:s + n], crops)
-
-    def _identify(self, st: _Track, embs: np.ndarray, crops: list[np.ndarray]) -> None:
-        embs = np.asarray(embs, dtype=np.float32)
-        embs = embs / np.maximum(np.linalg.norm(embs, axis=-1, keepdims=True), 1e-12)
-
-        # Keep the largest mutually consistent cluster inside this track.
-        # Ties break deterministically toward index 0 (highest-quality crop, since crops are sorted).
-        S = embs @ embs.T
-        medoid = int(np.argmax((S >= INTRA_TRACK_MIN_SIM).sum(axis=1)))
-        inliers = sorted(i for i in range(len(embs)) if float(S[medoid, i]) >= INTRA_TRACK_MIN_SIM)
-        if not inliers:
-            inliers = [medoid]
-        is_pure  = (len(inliers) == len(embs))
-        in_embs  = embs[inliers]
-        in_crops = [crops[i] for i in inliers]
-
-        with self.lock:
-            neighbours = [
-                k for k, cnt in self.covis.get(st.key, {}).items() if cnt >= COVIS_MIN_FRAMES
-            ]
-            exclude = {
-                u for u in (
-                    self.tracks[k].uid for k in neighbours if k in self.tracks
-                ) if u is not None
-            }
-
-        matched_uid, label, score, per_crop = self.db.match_track(
-            in_embs, REID_SIMILARITY_THRESHOLD, exclude, min_crop_sim=MIN_CROP_SIM
-        )
-        pils = [Image.fromarray(np.ascontiguousarray(c)) for c in in_crops]
-
-        if matched_uid is None:                                # new character
-            uid, label = self.db.create_identity(in_embs[0], pils[0]), None
-            kept = [in_embs[0]]
-            # Never enroll secondary crops from a mixed (ID-switched) track
-            extra = (
-                [
-                    i for i in range(1, len(in_embs))
-                    if float(in_embs[i] @ in_embs[0]) >= ADD_EMB_MIN_SIM
-                ]
-                if is_pure else []
-            )
-        else:                                                  # known character
-            uid = matched_uid
-            kept = []
-            # Only enroll new viewpoints from pure, confident matches (floor + dedup ceiling)
-            if is_pure and score is not None and score >= ADD_EMB_MIN_SIM:
-                max_row_sims = self.db.get_max_sims(uid, in_embs)
-                extra = [
-                    i for i in range(len(in_embs))
-                    if float(per_crop[i]) >= ADD_EMB_MIN_SIM
-                    and float(max_row_sims[i]) < ADD_EMB_MAX_SIM
-                ]
-            else:
-                extra = []
-
-        added = 0
-        for i in extra:
-            if self.db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
-                break
-            if kept and max(float(in_embs[i] @ k) for k in kept) >= ADD_EMB_MAX_SIM:
-                continue                                       # near-duplicate of something just stored
-            self.db.add_embedding(uid, in_embs[i], pils[i])
-            kept.append(in_embs[i])
-            added += 1
-
-        if DEBUG_REID:
-            sc_s = f"{score:.3f}" if score is not None else "n/a"
-            pc_s = f"[{per_crop.min():.3f}..{per_crop.max():.3f}]" if per_crop is not None else "n/a"
-            print(
-                f"[reid] key={st.key} inliers={len(inliers)}/{len(embs)} pure={is_pure} "
-                f"matched={matched_uid} -> uid={uid} score={sc_s} per_crop={pc_s} "
-                f"excl={sorted(exclude)} added={added}"
-            )
-
-        st.uid, st.label = uid, label
-        self.uid_info.setdefault(uid, {"label": label, "thumbnail": pils[0], "first_frame": st.first})
-
-
-def _close_track(st: _Track, worker: _IdentityWorker) -> None:
-    """Hand a track's best crops (best first) to the identity worker. Tracks without any usable crop stay unlabeled."""
-    if not st.cands:
-        return
-    st.closed = True
-    crops = [c.crop for c in sorted(st.cands, key=lambda c: -c.score)]
-    st.cands = []
-    worker.submit(st, crops)
-
-
-# --------------------------------------------------------------------------- #
-#  Threaded frame reader + (NVENC) ffmpeg writer
+#  Threaded frame reader + (NVENC / libx264) ffmpeg writer
 # --------------------------------------------------------------------------- #
 class _FrameReader:
     def __init__(self, cap: cv2.VideoCapture, maxsize: int = 64) -> None:
@@ -469,130 +353,293 @@ def _extract(res, epoch: int):
 
 
 # --------------------------------------------------------------------------- #
-#  Pass 1: YOLO + tracker  ->  best crops per TID  ->  DINOv3 / DB (in parallel)
+#  Stage 1 (ZeroGPU): YOLO + tracker -> batched DINOv3 embeddings + small thumbs
 # --------------------------------------------------------------------------- #
-def _track_and_identify(input_path, detector, embedder_session, db, blur_threshold, report):
+def track_and_embed_video(
+    input_path: str,
+    detector: YoloDetector,
+    embedder_session,
+    blur_threshold: float = BLUR_THRESHOLD,
+    profile: GPUProfile | None = None,
+) -> dict:
+    """
+    Runs entirely on the GPU worker with NO database access and NO background identity thread.
+    Returns a pickle-safe dict payload consumed by `identify_and_render_video()`.
+    """
+    t0 = time.perf_counter()
+
+    if profile is None:
+        profile = detect_gpu_profile()
+
+    embed_batch = profile.embed_batch if profile else MAX_EMBED_BATCH
+    jobs_per_pass = profile.jobs_per_pass if profile else MAX_JOBS_PER_PASS
+
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video: {input_path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    model      = detector.new_tracking_model()
-    track_kw   = dict(persist=True, tracker=_resolve_tracker_cfg(TRACKER_CFG),
-                      conf=DET_CONF, iou=DET_IOU, verbose=False, **detector.infer_kwargs)
+    model = detector.new_tracking_model()
+    track_kw = dict(
+        persist=True,
+        tracker=_resolve_tracker_cfg(TRACKER_CFG),
+        conf=DET_CONF,
+        iou=DET_IOU,
+        verbose=False,
+        imgsz=detector.imgsz,
+        device=profile.device,
+        half=profile.yolo_half,
+    )
 
-    tracks: dict[int, _Track]        = {}
-    active: dict[int, _Track]        = {}          # tracks still collecting crops
-    covis:  dict[int, dict[int, int]] = {}         # key -> {other_key: co-visible frame count}
-    lock = threading.Lock()
-
-    worker = _IdentityWorker(embedder_session, db, tracks, covis, lock)
-    worker.start()
-
+    tracks: dict[int, _Track] = {}
+    active: dict[int, _Track] = {}
+    covis: dict[int, dict[int, int]] = {}
     frame_keys: list[np.ndarray] = []
     frame_boxes: list[np.ndarray] = []
-    epoch, prev_small, frame_idx = 0, None, 0
+    track_results: list[dict] = []
 
+    pending: list[tuple[_Track, list[np.ndarray]]] = []
+    pending_crops = 0
+    n_embedded = 0
+
+    def _queue_track(st: _Track) -> None:
+        nonlocal pending_crops
+        if not st.cands:
+            return
+        st.closed = True
+        crops = [c.crop for c in sorted(st.cands, key=lambda c: -c.score)]
+        st.cands = []
+        pending.append((st, crops))
+        pending_crops += len(crops)
+
+    def _flush_pending() -> None:
+        nonlocal pending_crops, n_embedded
+        if not pending:
+            return
+        all_crops: list[np.ndarray] = []
+        spans: list[tuple[int, int]] = []
+        for _, crops in pending:
+            spans.append((len(all_crops), len(crops)))
+            all_crops.extend(crops)
+
+        embs = run_embedder_batch(embedder_session, all_crops, max_batch=embed_batch)
+        n_embedded += len(all_crops)
+
+        for (st, crops), (s, n) in zip(pending, spans):
+            thumbs_b64 = [
+                img_to_b64(_shrink(Image.fromarray(np.ascontiguousarray(c))))
+                for c in crops
+            ]
+            track_results.append({
+                "key":        int(st.key),
+                "first":      int(st.first),
+                "last":       int(st.last),
+                "embs":       np.ascontiguousarray(embs[s:s + n], dtype=np.float32),
+                "thumbs_b64": thumbs_b64,
+            })
+        pending.clear()
+        pending_crops = 0
+
+    epoch, prev_small, frame_idx = 0, None, 0
     reader = _FrameReader(cap)
     reader.start()
     try:
-        with db.defer_writes():
-            try:
-                while True:
-                    frame = reader.get()
-                    if frame is None:
-                        break
+        while True:
+            frame = reader.get()
+            if frame is None:
+                break
 
-                    # ---- scene cut: finish every open track, start a new tracking epoch ----
-                    small = cv2.cvtColor(cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA),
-                                         cv2.COLOR_BGR2GRAY)
-                    if prev_small is not None and cv2.absdiff(small, prev_small).mean() > SCENE_CUT_THRESHOLD:
-                        for st in active.values():
-                            _close_track(st, worker)
-                        active.clear()
-                        epoch += 1
-                        _reset_tracker(model)
-                    prev_small = small
-
-                    # ---- YOLO detection + tracker (ordered, GPU) ----
-                    res = model.track(frame, **track_kw)[0]
-                    keys, boxes, confs = _extract(res, epoch)
-                    frame_keys.append(keys)
-                    frame_boxes.append(boxes)
-
-                    keys_l = keys.tolist()
-                    unique_keys = list(dict.fromkeys(keys_l))
-                    if len(unique_keys) > 1:
-                        with lock:
-                            for a in unique_keys:
-                                cnts = covis.setdefault(a, {})
-                                for b in unique_keys:
-                                    if b != a:
-                                        cnts[b] = cnts.get(b, 0) + 1
-
-                    # ---- score this frame's crops of every track that still needs an identity ----
-                    img_h, img_w = frame.shape[:2]
-                    for k, (x1, y1, x2, y2), cf in zip(keys_l, boxes.tolist(), confs.tolist()):
-                        st = tracks.get(k)
-                        if st is None:
-                            st = _Track(k, frame_idx)
-                            with lock:
-                                tracks[k] = st
-                        st.last = frame_idx
-                        st.seen += 1
-                        if st.closed:
-                            continue
-                        active.setdefault(k, st)
-
-                        x1, y1 = max(x1, 0), max(y1, 0)
-                        x2, y2 = min(x2, img_w), min(y2, img_h)
-                        cw, ch = x2 - x1, y2 - y1
-                        if min(cw, ch) < MIN_CROP_SIDE or cf < CAND_MIN_CONF:
-                            continue
-                        view  = frame[y1:y2, x1:x2]                         # BGR view, no copy
-                        sharp = laplacian_variance(view)
-                        if sharp < blur_threshold:
-                            continue
-                        score = quality_score(cf, sharp, cw, ch)
-                        slot  = _slot(st.cands, score, frame_idx)
-                        if slot is None:
-                            continue
-                        cand = _Cand(score, frame_idx, cv2.cvtColor(view, cv2.COLOR_BGR2RGB))   # copy only if kept
-                        if slot == len(st.cands):
-                            st.cands.append(cand)
-                        else:
-                            st.cands[slot] = cand
-
-                    # ---- identify tracks that are mature (full crop set) or finished ----
-                    for k, st in list(active.items()):
-                        full = len(st.cands) >= TOP_CROPS_PER_TRACK and st.seen >= ID_AFTER_FRAMES
-                        if full or frame_idx - st.last > TRACK_IDLE_FRAMES:
-                            _close_track(st, worker)
-                            del active[k]
-
-                    frame_idx += 1
-                    if frame_idx % 16 == 0 and total_frames > 0:
-                        report(min(frame_idx / total_frames, 1.0), f"Tracking frame {frame_idx}/{total_frames}")
-
-                for st in active.values():                                   # end of video
-                    _close_track(st, worker)
+            # ---- scene cut: close open tracks, bump epoch, reset tracker ----
+            small = cv2.cvtColor(
+                cv2.resize(frame, (64, 64), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2GRAY,
+            )
+            if prev_small is not None and cv2.absdiff(small, prev_small).mean() > SCENE_CUT_THRESHOLD:
+                for st in active.values():
+                    _queue_track(st)
                 active.clear()
-            finally:
-                worker.finish()                  # drain the queue BEFORE leaving defer_writes()
+                epoch += 1
+                _reset_tracker(model)
+            prev_small = small
+
+            # ---- YOLO detection + tracker (ordered, GPU) ----
+            res = model.track(frame, **track_kw)[0]
+            keys, boxes, confs = _extract(res, epoch)
+            frame_keys.append(keys)
+            frame_boxes.append(boxes)
+
+            keys_l = keys.tolist()
+            unique_keys = list(dict.fromkeys(keys_l))
+            if len(unique_keys) > 1:
+                for a in unique_keys:
+                    cnts = covis.setdefault(a, {})
+                    for b in unique_keys:
+                        if b != a:
+                            cnts[b] = cnts.get(b, 0) + 1
+
+            # ---- score crops for tracks still collecting ----
+            img_h, img_w = frame.shape[:2]
+            for k, (x1, y1, x2, y2), cf in zip(keys_l, boxes.tolist(), confs.tolist()):
+                st = tracks.get(k)
+                if st is None:
+                    st = _Track(k, frame_idx)
+                    tracks[k] = st
+                st.last = frame_idx
+                st.seen += 1
+                if st.closed:
+                    continue
+                active.setdefault(k, st)
+
+                x1, y1 = max(x1, 0), max(y1, 0)
+                x2, y2 = min(x2, img_w), min(y2, img_h)
+                cw, ch = x2 - x1, y2 - y1
+                if min(cw, ch) < MIN_CROP_SIDE or cf < CAND_MIN_CONF:
+                    continue
+                view = frame[y1:y2, x1:x2]
+                sharp = laplacian_variance(view)
+                if sharp < blur_threshold:
+                    continue
+                score = quality_score(cf, sharp, cw, ch)
+                slot = _slot(st.cands, score, frame_idx)
+                if slot is None:
+                    continue
+                cand = _Cand(score, frame_idx, cv2.cvtColor(view, cv2.COLOR_BGR2RGB))
+                if slot == len(st.cands):
+                    st.cands.append(cand)
+                else:
+                    st.cands[slot] = cand
+
+            # ---- queue mature or idle tracks ----
+            for k, st in list(active.items()):
+                full = len(st.cands) >= TOP_CROPS_PER_TRACK and st.seen >= ID_AFTER_FRAMES
+                if full or frame_idx - st.last > TRACK_IDLE_FRAMES:
+                    _queue_track(st)
+                    del active[k]
+
+            if pending_crops >= embed_batch or len(pending) >= jobs_per_pass:
+                _flush_pending()
+
+            frame_idx += 1
+            if frame_idx % 60 == 0 and total_frames > 0:
+                print(f"[video] tracked {frame_idx}/{total_frames} frames")
+
+        for st in active.values():
+            _queue_track(st)
+        active.clear()
+        _flush_pending()
     finally:
         reader.stop()
 
-    if worker.error is not None:
-        raise RuntimeError(f"Identity worker failed: {worker.error!r}") from worker.error
     if frame_idx == 0:
         raise RuntimeError(f"Video contains no decodable frames: {input_path}")
 
-    return tracks, frame_keys, frame_boxes, worker.uid_info, worker.n_embedded
+    track_seconds = time.perf_counter() - t0
+    return {
+        "fps":               float(fps),
+        "frames":            frame_idx,
+        "frame_keys":        frame_keys,
+        "frame_boxes":       frame_boxes,
+        "covis":             covis,
+        "track_results":     track_results,
+        "all_track_count":   len(tracks),
+        "n_embedded":        n_embedded,
+        "track_seconds":     track_seconds,
+        "gpu_info":          profile.summary(),
+        "embedder_provider": embedder_session.get_providers()[0],
+        "embed_batch":       embed_batch,
+    }
 
 
 # --------------------------------------------------------------------------- #
-#  Pass 2: parallel drawing + encoding
+#  Stage 2 (main process, CPU): identity matching + DB writes + rendering
 # --------------------------------------------------------------------------- #
+def _match_and_enroll_tracks(
+    track_results: list[dict],
+    covis: dict[int, dict[int, int]],
+    db: PersonDatabase,
+) -> tuple[dict[int, tuple[int, str | None]], dict[int, dict]]:
+    key_info: dict[int, tuple[int, str | None]] = {}
+    uid_info: dict[int, dict] = {}
+    assigned_uid: dict[int, int] = {}
+
+    with db.defer_writes():
+        for rec in track_results:
+            key = int(rec["key"])
+            embs = np.atleast_2d(np.asarray(rec["embs"], dtype=np.float32))
+            embs = embs / np.maximum(np.linalg.norm(embs, axis=-1, keepdims=True), 1e-12)
+            thumbs_b64 = rec["thumbs_b64"]
+
+            # Keep largest mutually consistent cluster inside this track (medoid tie-break -> index 0)
+            S = embs @ embs.T
+            medoid = int(np.argmax((S >= INTRA_TRACK_MIN_SIM).sum(axis=1)))
+            inliers = sorted(i for i in range(len(embs)) if float(S[medoid, i]) >= INTRA_TRACK_MIN_SIM)
+            if not inliers:
+                inliers = [medoid]
+            is_pure = (len(inliers) == len(embs))
+            in_embs = embs[inliers]
+            pils = [b64_to_img(thumbs_b64[i]) for i in inliers]
+
+            neighbours = [
+                k for k, cnt in covis.get(key, {}).items() if cnt >= COVIS_MIN_FRAMES
+            ]
+            exclude = {assigned_uid[k] for k in neighbours if k in assigned_uid}
+
+            matched_uid, label, score, per_crop = db.match_track(
+                in_embs, REID_SIMILARITY_THRESHOLD, exclude, min_crop_sim=MIN_CROP_SIM
+            )
+
+            if matched_uid is None:
+                uid, label = db.create_identity(in_embs[0], pils[0]), None
+                kept = [in_embs[0]]
+                extra = (
+                    [
+                        i for i in range(1, len(in_embs))
+                        if float(in_embs[i] @ in_embs[0]) >= ADD_EMB_MIN_SIM
+                    ]
+                    if is_pure else []
+                )
+            else:
+                uid = matched_uid
+                kept = []
+                if is_pure and score is not None and score >= ADD_EMB_MIN_SIM:
+                    max_row_sims = db.get_max_sims(uid, in_embs)
+                    extra = [
+                        i for i in range(len(in_embs))
+                        if float(per_crop[i]) >= ADD_EMB_MIN_SIM
+                        and float(max_row_sims[i]) < ADD_EMB_MAX_SIM
+                    ]
+                else:
+                    extra = []
+
+            added = 0
+            for i in extra:
+                if db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
+                    break
+                if kept and max(float(in_embs[i] @ k) for k in kept) >= ADD_EMB_MAX_SIM:
+                    continue
+                db.add_embedding(uid, in_embs[i], pils[i])
+                kept.append(in_embs[i])
+                added += 1
+
+            if DEBUG_REID:
+                sc_s = f"{score:.3f}" if score is not None else "n/a"
+                pc_s = f"[{per_crop.min():.3f}..{per_crop.max():.3f}]" if per_crop is not None else "n/a"
+                print(
+                    f"[reid] key={key} inliers={len(inliers)}/{len(embs)} pure={is_pure} "
+                    f"matched={matched_uid} -> uid={uid} score={sc_s} per_crop={pc_s} "
+                    f"excl={sorted(exclude)} added={added}"
+                )
+
+            assigned_uid[key] = uid
+            key_info[key] = (uid, label)
+            uid_info.setdefault(
+                uid, {"label": label, "thumbnail": pils[0], "first_frame": rec["first"]}
+            )
+
+    return key_info, uid_info
+
+
 def _draw(frame: np.ndarray, keys: np.ndarray, boxes: np.ndarray, key_info: dict[int, tuple]) -> None:
     for k, (x1, y1, x2, y2) in zip(keys.tolist(), boxes.tolist()):
         uid, label = key_info.get(k, (None, None))
@@ -618,6 +665,7 @@ def _render(input_path, out_path, fps, frame_keys, frame_boxes, key_info, report
     reader = _FrameReader(cap)
     reader.start()
     writer, idx, done = None, 0, False
+    pool = _get_video_pool()
     try:
         while not done and idx < n:
             chunk: list[np.ndarray] = []
@@ -634,8 +682,7 @@ def _render(input_path, out_path, fps, frame_keys, frame_boxes, key_info, report
                 h, w = chunk[0].shape[:2]
                 writer = _open_writer(input_path, out_path, w, h, fps)
 
-            # cv2 drawing releases the GIL -> frames of a chunk are drawn in parallel
-            list(_VIDEO_POOL.map(
+            list(pool.map(
                 lambda a: _draw(a[0], a[1], a[2], key_info),
                 [(f, frame_keys[idx + i], frame_boxes[idx + i]) for i, f in enumerate(chunk)],
             ))
@@ -652,8 +699,61 @@ def _render(input_path, out_path, fps, frame_keys, frame_boxes, key_info, report
     return encoder_name
 
 
+def identify_and_render_video(
+    input_path: str,
+    gpu_payload: dict,
+    db: PersonDatabase,
+    progress_callback=None,
+) -> tuple[str, dict, dict]:
+    """Runs safely in the main Gradio process: updates `db` RAM+disk and encodes the output video."""
+    t_stage2 = time.perf_counter()
+    out_path = _build_output_path(input_path)
+
+    def report(frac: float, msg: str, lo: float = PASS1_SHARE, hi: float = 1.0) -> None:
+        if progress_callback:
+            progress_callback(min(lo + (hi - lo) * frac, 0.99), msg)
+
+    report(0.0, "Matching identities against database…")
+    key_info, uid_info = _match_and_enroll_tracks(
+        gpu_payload["track_results"], gpu_payload["covis"], db
+    )
+
+    encoder = _render(
+        input_path,
+        out_path,
+        gpu_payload["fps"],
+        gpu_payload["frame_keys"],
+        gpu_payload["frame_boxes"],
+        key_info,
+        lambda f, m: report(f, m, PASS1_SHARE, 1.0),
+    )
+
+    render_seconds = time.perf_counter() - t_stage2
+    track_seconds = float(gpu_payload["track_seconds"])
+    frames = int(gpu_payload["frames"])
+    elapsed = track_seconds + render_seconds
+
+    stats = {
+        "frames":         frames,
+        "seconds":        elapsed,
+        "fps":            frames / elapsed if elapsed > 0 else 0.0,
+        "track_seconds":  track_seconds,
+        "render_seconds": render_seconds,
+        "tracks":         int(gpu_payload["all_track_count"]),
+        "tracks_labeled": len(key_info),
+        "embedded":       int(gpu_payload["n_embedded"]),
+        "encoder":        encoder,
+        "gpu":            gpu_payload["gpu_info"],
+        "embedder":       gpu_payload["embedder_provider"],
+        "embed_batch":    int(gpu_payload["embed_batch"]),
+    }
+    if progress_callback:
+        progress_callback(1.0, "Done")
+    return out_path, uid_info, stats
+
+
 # --------------------------------------------------------------------------- #
-#  Main entry point (same signature / return value as before)
+#  Backwards-compatible single entry point (non-ZeroGPU / CLI usage)
 # --------------------------------------------------------------------------- #
 def process_video(
     input_path: str,
@@ -663,44 +763,12 @@ def process_video(
     blur_threshold: float = BLUR_THRESHOLD,
     progress_callback=None,
 ) -> tuple[str, dict, dict]:
-    cap = cv2.VideoCapture(input_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Cannot open video: {input_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    cap.release()
-    out_path = _build_output_path(input_path)
-
-    def report(frac: float, msg: str, lo: float = 0.0, hi: float = 1.0) -> None:
-        if progress_callback:
-            progress_callback(min(lo + (hi - lo) * frac, 0.99), msg)
-
-    t0 = time.perf_counter()
-    tracks, frame_keys, frame_boxes, uid_info, n_embedded = _track_and_identify(
-        input_path, detector, embedder_session, db, blur_threshold,
-        lambda f, m: report(f, m, 0.0, PASS1_SHARE),
-    )
-    t1 = time.perf_counter()
-
-    key_info = {k: (st.uid, st.label) for k, st in tracks.items() if st.uid is not None}
-    encoder = _render(
-        input_path, out_path, fps, frame_keys, frame_boxes, key_info,
-        lambda f, m: report(f, m, PASS1_SHARE, 1.0),
-    )
-    t2 = time.perf_counter()
-
-    frames = len(frame_keys)
-    elapsed = t2 - t0
-    stats = {
-        "frames":         frames,
-        "seconds":        elapsed,
-        "fps":            frames / elapsed if elapsed > 0 else 0.0,
-        "track_seconds":  t1 - t0,
-        "render_seconds": t2 - t1,
-        "tracks":         len(tracks),
-        "tracks_labeled": len(key_info),
-        "embedded":       n_embedded,
-        "encoder":        encoder,
-    }
+    profile = detect_gpu_profile()
+    if isinstance(embedder_session, str):
+        embedder_session = get_embedder_session(embedder_session, profile)
     if progress_callback:
-        progress_callback(1.0, "Done")
-    return out_path, uid_info, stats
+        progress_callback(0.02, "Tracking & embedding…")
+    payload = track_and_embed_video(
+        input_path, detector, embedder_session, blur_threshold=blur_threshold, profile=profile
+    )
+    return identify_and_render_video(input_path, payload, db, progress_callback=progress_callback)
