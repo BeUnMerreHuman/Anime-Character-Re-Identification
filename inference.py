@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from model import run_detector, run_embedder_batch
@@ -39,6 +40,41 @@ def _render(original_image: Image.Image, session_det: dict) -> tuple[Image.Image
     return draw_image, options
 
 
+def finalize_detection(
+    original_image: Image.Image,
+    boxes: np.ndarray,
+    scores: np.ndarray,
+    embeddings: np.ndarray,
+    db,
+    session_det: dict,
+) -> tuple[Image.Image | None, list, str, dict]:
+    """CPU-side DB matching and annotation (runs in main Gradio process outside @spaces.GPU)."""
+    if original_image is None:
+        return None, [], "Upload an image first.", session_det
+
+    if len(boxes) == 0:
+        return original_image.copy(), [], "No characters detected.", {}
+
+    crops = [original_image.crop(tuple(float(v) for v in b)) for b in boxes]
+    new_session: dict = {}
+    for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
+        uid, name, sim = db.search(emb)
+        new_session[f"Detection_{idx}"] = {
+            "emb":        emb,
+            "thumbnail":  crop,
+            "bbox":       [float(v) for v in box],
+            "uid":        uid,
+            "name":       name,
+            "similarity": sim,
+            "score":      float(score),
+            "is_known":   uid is not None,
+            "saved":      False,
+        }
+
+    draw_image, options = _render(original_image, new_session)
+    return draw_image, options, f"{len(options)} character(s) detected.", new_session
+
+
 def perform_detection(
     original_image: Image.Image,
     detector,
@@ -49,30 +85,13 @@ def perform_detection(
     if original_image is None:
         return None, [], "Upload an image first.", session_det
 
-    boxes, scores, _ = run_detector(detector, original_image)      # boxes already clipped
+    boxes, scores, _ = run_detector(detector, original_image)
     if len(boxes) == 0:
         return original_image.copy(), [], "No characters detected.", {}
 
     crops = [original_image.crop(tuple(float(v) for v in b)) for b in boxes]
     embeddings = run_embedder_batch(embedder_session, crops)
-
-    new_session: dict = {}
-    for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
-        uid, name, sim = db.search(emb)                            # RAM lookup
-        new_session[f"Detection_{idx}"] = {
-            "emb":        emb,
-            "thumbnail":  crop,
-            "bbox":       [float(v) for v in box],
-            "uid":        uid,
-            "name":       name,
-            "similarity": sim,
-            "score":      float(score),
-            "is_known":   uid is not None,
-            "saved":      False,       # becomes True once this embedding is stored in the DB
-        }
-
-    draw_image, options = _render(original_image, new_session)
-    return draw_image, options, f"{len(options)} character(s) detected.", new_session
+    return finalize_detection(original_image, boxes, scores, embeddings, db, session_det)
 
 
 def redraw_image_from_state(original_image: Image.Image, session_det: dict) -> tuple[Image.Image, list]:
@@ -133,7 +152,7 @@ def save_and_update_label(choice_key: str, session_det: dict, db, new_label: str
         msg = f"✓ Created new ID {uid}."
     else:
         uid = det["uid"]
-        if not det.get("saved"):                      # don't store the same embedding twice
+        if not det.get("saved"):
             db.add_embedding(uid, det["emb"], det["thumbnail"])
             det["saved"] = True
         msg = f"✓ Updated embeddings for ID {uid} ({db.get_embedding_count(uid)} total)."
@@ -142,7 +161,7 @@ def save_and_update_label(choice_key: str, session_det: dict, db, new_label: str
     if label:
         final_uid, merged_away = db.assign_label_and_merge(uid, label)
         affected = {u for u in (uid, merged_away) if u is not None}
-        for d in session_det.values():                # keep every detection on this image consistent
+        for d in session_det.values():
             if d.get("uid") in affected:
                 d["uid"], d["name"] = final_uid, label
         msg += f" Label set to '{label}'."

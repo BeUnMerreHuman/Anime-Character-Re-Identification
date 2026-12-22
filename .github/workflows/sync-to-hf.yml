@@ -1,0 +1,60 @@
+name: Sync to Hugging Face Space
+
+on:
+  push:
+    branches:
+      - HuggingFaceHub
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync-to-hub:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install huggingface_hub
+        run: python -m pip install --upgrade huggingface_hub
+
+      - name: Upload to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SPACE_ID: Be-Un-Merre-Human/Anime-Character-Detector
+        run: |
+          python - <<'EOF'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_folder(
+              folder_path=".",
+              repo_id=os.environ["SPACE_ID"],
+              repo_type="space",
+              commit_message=f"Sync from GitHub ({os.environ['GITHUB_SHA'][:7]})",
+              ignore_patterns=[
+                  ".git/**",
+                  ".github/**",
+                  ".gitignore",
+                  ".venv/**",
+                  ".python-version",
+                  "__pycache__/**",
+                  "**/__pycache__/**",
+                  "*.pyc",
+                  "pyproject.toml",
+                  "uv.lock",
+                  "database/**",
+                  "models/**",
+                  "*_output.mp4",
+              ],
+          )
+          EOF

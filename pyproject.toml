@@ -1,32 +1,26 @@
 [project]
-name = "anime-character-re-identification"
+name = "anime-character-re-identification-hf-space-export"
 version = "0.1.0"
-description = "Add your description here"
+requires-python = ">=3.12"
 readme = "README.md"
 authors = [
     { name = "BeUnMerreHuman", email = "muneeburrehmansiddiqui98@gmail.com" }
 ]
-requires-python = ">=3.13"
 dependencies = [
-    "gradio>=6.32.0",
-    "kaggle>=2.2.5",
-    "lancedb>=0.42.1",
-    "numpy>=2.5.5",
-    "onnxruntime-gpu[cuda,cudnn]<1.27",
-    "opencv-python>=5.1.0.95",
-    "pandas>=3.1.1",
-    "pillow>=13.0.0",
-    "pyarrow>=26.0.1",
-    "six>=1.17.0",
-    "ultralytics>=8.4.246",
+    "gradio",
+    "huggingface-hub",
+    "lancedb",
+    "numpy",
+    "onnxruntime-gpu",
+    "opencv-python",
+    "pandas",
+    "pillow",
+    "pyarrow",
+    "spaces",
+    "torch",
+    "torchvision",
+    "ultralytics",
 ]
-
-[project.scripts]
-anime-character-re-identification = "anime_character_re_identification:main"
-
-[build-system]
-requires = ["uv_build>=0.13.7,<0.14.0"]
-build-backend = "uv_build"
 
 [tool.uv]
 package = false

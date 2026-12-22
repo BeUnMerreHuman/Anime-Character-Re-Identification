@@ -1,26 +1,44 @@
 import os
 
-import gradio as gr
-from PIL import Image, ImageOps
+try:
+    import spaces
+except ImportError:
+    class _FallbackSpaces:
+        @staticmethod
+        def GPU(fn=None, **_kwargs):
+            if fn is not None:
+                return fn
+            return lambda f: f
+    spaces = _FallbackSpaces()
 
-import onnxruntime as ort
-ort.preload_dlls()
+import gradio as gr
+import numpy as np
+from PIL import Image, ImageOps
 
 import inference
 import video_inference
 from database import PersonDatabase
-from model import load_pipeline
+from model import (
+    detect_gpu_profile,
+    get_embedder_session,
+    load_models_cpu,
+    run_detector,
+    run_embedder_batch,
+)
 
 
-print("Initialising pipeline …")
-detector, embedder_session = load_pipeline()
+print("Initialising pipeline (CPU startup for ZeroGPU) …")
+detector, embedder_onnx = load_models_cpu()
 db = PersonDatabase()
-print("Ready.")
+print("Ready. GPU resources are acquired on demand inside @spaces.GPU.")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 VIDEO_HINT = "Upload a video and click **Run Detection** to process it frame-by-frame."
 NO_METRICS = "Select a detection to see metrics."
+
+VIDEO_MIN_GPU_DURATION = 60
+VIDEO_MAX_GPU_DURATION = int(os.environ.get("ZEROGPU_VIDEO_MAX_DURATION", "180"))
 
 
 def _count_label(n: int) -> str:
@@ -40,6 +58,53 @@ def _media_kind(path):
 
 def _load_image(path) -> Image.Image:
     return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+
+
+# --------------------------------------------------------------------------- #
+#  ZeroGPU entry points (pure pickle-safe inputs/outputs; no DB access inside)
+# --------------------------------------------------------------------------- #
+def _estimate_video_duration(path, blur_thr=video_inference.BLUR_THRESHOLD) -> int:
+    if not path:
+        return VIDEO_MIN_GPU_DURATION
+    try:
+        est = video_inference.estimate_gpu_seconds(path)
+        return int(min(max(est, VIDEO_MIN_GPU_DURATION), VIDEO_MAX_GPU_DURATION))
+    except Exception:
+        return VIDEO_MIN_GPU_DURATION
+
+
+@spaces.GPU(duration=30)
+def _gpu_detect_image(orig_image: Image.Image):
+    profile = detect_gpu_profile()
+    print(f"[image] {profile.summary()}")
+
+    boxes, scores, labels = run_detector(
+        detector, orig_image, device=profile.device, half=profile.half
+    )
+    if len(boxes) == 0:
+        return (
+            boxes,
+            scores,
+            labels,
+            np.empty((0, 0), dtype=np.float32),
+            f"{profile.summary()} | embedder: skipped",
+        )
+
+    crops = [orig_image.crop(tuple(float(v) for v in b)) for b in boxes]
+    embedder = get_embedder_session(embedder_onnx, profile)
+    embeddings = run_embedder_batch(embedder, crops, max_batch=profile.embed_batch)
+    provider = embedder.get_providers()[0]
+    return boxes, scores, labels, embeddings, f"{profile.summary()} | embedder: {provider}"
+
+
+@spaces.GPU(duration=_estimate_video_duration)
+def _gpu_track_video(path: str, blur_thr: float):
+    profile = detect_gpu_profile()
+    print(f"[video] {profile.summary()}")
+    embedder = get_embedder_session(embedder_onnx, profile)
+    return video_inference.track_and_embed_video(
+        path, detector, embedder, blur_threshold=float(blur_thr), profile=profile
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -86,9 +151,11 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
     if kind == "image":
         if orig_image is None:
             orig_image = _load_image(path)
-        draw_image, options, status, session = inference.perform_detection(
-            orig_image, detector, embedder_session, db, session_det
+        boxes, scores, _labels, embeddings, gpu_info = _gpu_detect_image(orig_image)
+        draw_image, options, status, session = inference.finalize_detection(
+            orig_image, boxes, scores, embeddings, db, session_det
         )
+        status = f"{status}  \n*({gpu_info})*"
         first = options[0][1] if options else None
         return (
             draw_image, keep,
@@ -96,13 +163,15 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
             status, session, keep,
         )
 
-    # ---- video ----
+    # ---- video (Pass 1 on ZeroGPU, Pass 2 matching & encoding on CPU) ----
+    progress(0.02, desc="Tracking & embedding on ZeroGPU…")
+    gpu_payload = _gpu_track_video(path, float(blur_thr))
+
     def progress_cb(frac, msg):
         progress(frac, desc=msg)
 
-    final_path, uid_info, stats = video_inference.process_video(
-        path, detector, embedder_session, db,
-        blur_threshold=float(blur_thr), progress_callback=progress_cb,
+    final_path, uid_info, stats = video_inference.identify_and_render_video(
+        path, gpu_payload, db, progress_callback=progress_cb,
     )
     status = (
         "✓ **Video processing complete.**\n\n"
@@ -110,8 +179,10 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         f"- Frames: {stats['frames']} in {stats['seconds']:.1f}s (**{stats['fps']:.1f} FPS**)\n"
         f"- Tracks: {stats['tracks']} ({stats['tracks_labeled']} identified) · "
         f"crops embedded: {stats['embedded']} (best crops per tracker ID)\n"
-        f"- Tracking: {stats['track_seconds']:.1f}s · rendering: {stats['render_seconds']:.1f}s\n"
-        f"- Encoder: `{stats['encoder']}`\n\n"
+        f"- Tracking & embedding (GPU): {stats['track_seconds']:.1f}s · "
+        f"matching & rendering (CPU): {stats['render_seconds']:.1f}s\n"
+        f"- GPU: `{stats['gpu']}` · embedder: `{stats['embedder']}` "
+        f"(batch={stats['embed_batch']}) · encoder: `{stats['encoder']}`\n\n"
         "New identities are being saved to the database in the background."
     )
     return keep, final_path, keep, keep, keep, keep, status
@@ -232,7 +303,6 @@ def _build_manager_state(
         gallery_items = []
         gallery_hdr = "#### Stored Images (0)"
 
-    # Restore/advance selected gallery image if requested (e.g., right after deleting one)
     if preferred_row_idx is not None and row_uids:
         idx = min(max(0, preferred_row_idx), len(row_uids) - 1)
         sel_row_uid = row_uids[idx]
@@ -253,7 +323,7 @@ def _build_manager_state(
         gr.update(choices=all_choices, value=selected_uid),
         current_label,
         gr.update(choices=merge_choices, value=None),
-        False,                                          # reset delete-ID confirmation checkbox
+        False,
         gallery_hdr,
         gallery_items,
         row_uids,
@@ -261,7 +331,7 @@ def _build_manager_state(
         img_info,
         del_img_btn,
         status_msg if status_msg is not None else gr.update(),
-        gr.update(choices=db.get_ui_options()),         # keep Tab 1 label dropdown synced
+        gr.update(choices=db.get_ui_options()),
     )
 
 
