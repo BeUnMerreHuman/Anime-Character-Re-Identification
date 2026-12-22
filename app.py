@@ -28,7 +28,7 @@ from model import (
 
 
 print("Initialising pipeline (CPU startup for ZeroGPU) …")
-detector, embedder_onnx = load_models_cpu()
+detector, embedder_ckpt = load_models_cpu()
 db = PersonDatabase()
 print("Ready. GPU resources are acquired on demand inside @spaces.GPU.")
 
@@ -79,7 +79,7 @@ def _gpu_detect_image(orig_image: Image.Image):
     print(f"[image] {profile.summary()}")
 
     boxes, scores, labels = run_detector(
-        detector, orig_image, device=profile.device, half=profile.half
+        detector, orig_image, device=profile.device, half=profile.yolo_half
     )
     if len(boxes) == 0:
         return (
@@ -88,20 +88,23 @@ def _gpu_detect_image(orig_image: Image.Image):
             labels,
             np.empty((0, 0), dtype=np.float32),
             f"{profile.summary()} | embedder: skipped",
+            None,
         )
 
     crops = [orig_image.crop(tuple(float(v) for v in b)) for b in boxes]
-    embedder = get_embedder_session(embedder_onnx, profile)
+    embedder = get_embedder_session(embedder_ckpt, profile)
     embeddings = run_embedder_batch(embedder, crops, max_batch=profile.embed_batch)
     provider = embedder.get_providers()[0]
-    return boxes, scores, labels, embeddings, f"{profile.summary()} | embedder: {provider}"
+    thr_txt = f" | thr={embedder.threshold:.3f}" if embedder.threshold is not None else ""
+    info = f"{profile.summary()} | embedder: {provider} ({embedder.emb_dim}d{thr_txt})"
+    return boxes, scores, labels, embeddings, info, embedder.threshold
 
 
 @spaces.GPU(duration=_estimate_video_duration)
 def _gpu_track_video(path: str, blur_thr: float):
     profile = detect_gpu_profile()
     print(f"[video] {profile.summary()}")
-    embedder = get_embedder_session(embedder_onnx, profile)
+    embedder = get_embedder_session(embedder_ckpt, profile)
     return video_inference.track_and_embed_video(
         path, detector, embedder, blur_threshold=float(blur_thr), profile=profile
     )
@@ -151,9 +154,10 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
     if kind == "image":
         if orig_image is None:
             orig_image = _load_image(path)
-        boxes, scores, _labels, embeddings, gpu_info = _gpu_detect_image(orig_image)
+        boxes, scores, _labels, embeddings, gpu_info, embedder_thr = _gpu_detect_image(orig_image)
         draw_image, options, status, session = inference.finalize_detection(
-            orig_image, boxes, scores, embeddings, db, session_det
+            orig_image, boxes, scores, embeddings, db, session_det,
+            embedder_threshold=embedder_thr,
         )
         status = f"{status}  \n*({gpu_info})*"
         first = options[0][1] if options else None
@@ -173,6 +177,12 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
     final_path, uid_info, stats = video_inference.identify_and_render_video(
         path, gpu_payload, db, progress_callback=progress_cb,
     )
+    dim_txt = f"{stats['embedder_dim']}d" if stats.get("embedder_dim") else "?d"
+    thr_txt = (
+        f"{stats['embedder_threshold']:.3f}"
+        if stats.get("embedder_threshold") is not None
+        else "n/a"
+    )
     status = (
         "✓ **Video processing complete.**\n\n"
         f"- Identities in this video: **{len(uid_info)}**\n"
@@ -182,7 +192,7 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         f"- Tracking & embedding (GPU): {stats['track_seconds']:.1f}s · "
         f"matching & rendering (CPU): {stats['render_seconds']:.1f}s\n"
         f"- GPU: `{stats['gpu']}` · embedder: `{stats['embedder']}` "
-        f"(batch={stats['embed_batch']}) · encoder: `{stats['encoder']}`\n\n"
+        f"({dim_txt}, thr={thr_txt}, batch={stats['embed_batch']}) · encoder: `{stats['encoder']}`\n\n"
         "New identities are being saved to the database in the background."
     )
     return keep, final_path, keep, keep, keep, keep, status

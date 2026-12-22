@@ -7,11 +7,10 @@ authors = [
     { name = "BeUnMerreHuman", email = "muneeburrehmansiddiqui98@gmail.com" }
 ]
 dependencies = [
-    "gradio",
+    "gradio[oauth,mcp]==6.32.0",
     "huggingface-hub",
     "lancedb",
     "numpy",
-    "onnxruntime-gpu",
     "opencv-python",
     "pandas",
     "pillow",

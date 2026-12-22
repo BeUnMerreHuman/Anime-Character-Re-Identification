@@ -3,8 +3,8 @@ from __future__ import annotations
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+import database as db_cfg
 from model import run_detector, run_embedder_batch
-from database import THRESHOLD_CONFIDENT, THRESHOLD_UNCERTAIN, MIN_EMBEDDINGS_UNCERTAIN
 
 
 def _get_font(size: int = 16):
@@ -47,28 +47,37 @@ def finalize_detection(
     embeddings: np.ndarray,
     db,
     session_det: dict,
+    embedder_threshold: float | None = None,
 ) -> tuple[Image.Image | None, list, str, dict]:
     """CPU-side DB matching and annotation (runs in main Gradio process outside @spaces.GPU)."""
     if original_image is None:
         return None, [], "Upload an image first.", session_det
 
+    if embedder_threshold is not None and hasattr(db, "apply_model_threshold"):
+        db.apply_model_threshold(embedder_threshold)
+
     if len(boxes) == 0:
         return original_image.copy(), [], "No characters detected.", {}
+
+    thr_conf = float(getattr(db, "threshold_confident", db_cfg.THRESHOLD_CONFIDENT))
+    thr_unc = float(getattr(db, "threshold_uncertain", db_cfg.THRESHOLD_UNCERTAIN))
 
     crops = [original_image.crop(tuple(float(v) for v in b)) for b in boxes]
     new_session: dict = {}
     for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
         uid, name, sim = db.search(emb)
         new_session[f"Detection_{idx}"] = {
-            "emb":        emb,
-            "thumbnail":  crop,
-            "bbox":       [float(v) for v in box],
-            "uid":        uid,
-            "name":       name,
-            "similarity": sim,
-            "score":      float(score),
-            "is_known":   uid is not None,
-            "saved":      False,
+            "emb":           emb,
+            "thumbnail":     crop,
+            "bbox":          [float(v) for v in box],
+            "uid":           uid,
+            "name":          name,
+            "similarity":    sim,
+            "score":         float(score),
+            "is_known":      uid is not None,
+            "saved":         False,
+            "thr_confident": thr_conf,
+            "thr_uncertain": thr_unc,
         }
 
     draw_image, options = _render(original_image, new_session)
@@ -91,7 +100,11 @@ def perform_detection(
 
     crops = [original_image.crop(tuple(float(v) for v in b)) for b in boxes]
     embeddings = run_embedder_batch(embedder_session, crops)
-    return finalize_detection(original_image, boxes, scores, embeddings, db, session_det)
+    embedder_threshold = getattr(embedder_session, "threshold", None)
+    return finalize_detection(
+        original_image, boxes, scores, embeddings, db, session_det,
+        embedder_threshold=embedder_threshold,
+    )
 
 
 def redraw_image_from_state(original_image: Image.Image, session_det: dict) -> tuple[Image.Image, list]:
@@ -109,18 +122,20 @@ def get_detection_metrics(choice_key: str, session_det: dict) -> tuple[str | Non
 
     score_pct = int(det["score"] * 100)
     sim_val = f"{det['similarity']:.3f}" if det["similarity"] is not None else "N/A"
+    thr_conf = float(det.get("thr_confident", db_cfg.THRESHOLD_CONFIDENT))
+    thr_unc = float(det.get("thr_uncertain", db_cfg.THRESHOLD_UNCERTAIN))
 
     if det["is_known"]:
         zone = (
             "confident"
-            if det["similarity"] is not None and det["similarity"] >= THRESHOLD_CONFIDENT
+            if det["similarity"] is not None and det["similarity"] >= thr_conf
             else "uncertain (voted)"
         )
         metrics = (
             f"**Matched ID {det['uid']}** *(zone: {zone})* — "
             f"Confidence: {score_pct}% | Similarity: {sim_val} | "
-            f"Threshold: ≥{THRESHOLD_CONFIDENT} confident / "
-            f"≥{THRESHOLD_UNCERTAIN}+{MIN_EMBEDDINGS_UNCERTAIN} embs uncertain"
+            f"Threshold: ≥{thr_conf:.3f} confident / "
+            f"≥{thr_unc:.3f}+{db_cfg.MIN_EMBEDDINGS_UNCERTAIN} embs uncertain"
         )
     else:
         metrics = f"**No Match (New Character)** — Confidence: {score_pct}% | Best Similarity: {sim_val}"

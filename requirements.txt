@@ -61,8 +61,6 @@ filelock==4.3.1
     # via
     #   huggingface-hub
     #   torch
-flatbuffers==25.12.19
-    # via onnxruntime-gpu
 fsspec==2026.9.0
     # via
     #   gradio-client
@@ -152,7 +150,6 @@ numpy==2.5.5
     #   anime-character-re-identification-hf-space-export
     #   gradio
     #   lancedb
-    #   onnxruntime-gpu
     #   opencv-python
     #   pandas
     #   torchvision
@@ -201,8 +198,6 @@ nvidia-nvshmem-cu13==3.4.5 ; sys_platform == 'linux'
     # via torch
 nvidia-nvtx==13.0.85 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via cuda-toolkit
-onnxruntime-gpu==1.26.0
-    # via anime-character-re-identification-hf-space-export
 opencv-python==5.1.0.95
     # via
     #   anime-character-re-identification-hf-space-export
@@ -218,7 +213,6 @@ packaging==26.4
     #   gradio-client
     #   huggingface-hub
     #   lancedb
-    #   onnxruntime-gpu
     #   spaces
 pandas==3.1.1
     # via
@@ -230,8 +224,6 @@ pillow==13.0.0
     #   gradio
     #   torchvision
     #   ultralytics
-protobuf==7.36.2
-    # via onnxruntime-gpu
 psutil==7.2.2
     # via ultralytics
 pyarrow==26.0.1

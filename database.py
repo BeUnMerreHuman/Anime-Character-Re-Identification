@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import base64
 import io
+import json
 import os
 import queue
 import threading
@@ -15,12 +16,34 @@ import numpy as np
 import pyarrow as pa
 from PIL import Image
 
-THRESHOLD_CONFIDENT      = 0.80
-THRESHOLD_UNCERTAIN      = 0.69
-MIN_EMBEDDINGS_UNCERTAIN = 5
-TOP_K_VOTE               = 5
+EMBED_DIM          = int(os.environ.get("EMBED_DIM", "512"))
+DEFAULT_TABLE_NAME = os.environ.get("DB_TABLE_NAME", "identities_dinov3_head512")
+DEFAULT_MODEL_ID   = os.environ.get(
+    "EMBEDDER_MODEL_ID", "Be-Un-Merre-Human/Anime-Character-Embedder:best_model_head.pt:head:512d"
+)
+
+# Env-overridable fallback thresholds. When best_model_head.pt loads, call
+# `db.apply_model_threshold(ckpt_threshold)` to recalibrate from its saved val threshold
+# (unless the corresponding env var is explicitly pinned).
+_ENV_CONF_SET = "DB_THRESHOLD_CONFIDENT" in os.environ
+_ENV_UNC_SET  = "DB_THRESHOLD_UNCERTAIN" in os.environ
+_ENV_CROP_SET = "DB_MIN_CROP_SIM" in os.environ
+
+THRESHOLD_CONFIDENT      = float(os.environ.get("DB_THRESHOLD_CONFIDENT", "0.60"))
+THRESHOLD_UNCERTAIN      = float(os.environ.get("DB_THRESHOLD_UNCERTAIN", "0.52"))
+MIN_EMBEDDINGS_UNCERTAIN = int(os.environ.get("DB_MIN_EMBEDDINGS_UNCERTAIN", "5"))
+TOP_K_VOTE               = int(os.environ.get("DB_TOP_K_VOTE", "5"))
 THUMB_MAX_SIDE           = 192
-MIN_CROP_SIM_DEFAULT     = 0.65
+MIN_CROP_SIM_DEFAULT     = float(os.environ.get("DB_MIN_CROP_SIM", "0.47"))
+
+
+def derive_db_thresholds(base_threshold: float) -> tuple[float, float, float]:
+    """Derive (confident, uncertain, min_crop_sim) from the checkpoint's balanced-acc threshold."""
+    t = float(base_threshold)
+    unc = float(np.clip(t, 0.0, 0.95))
+    conf = float(np.clip(t + 0.08, unc, 0.95))
+    min_crop = float(np.clip(t - 0.05, 0.0, unc))
+    return round(conf, 4), round(unc, 4), round(min_crop, 4)
 
 
 def img_to_b64(img: Image.Image) -> str:
@@ -49,25 +72,34 @@ class PersonDatabase:
     """
     LanceDB-backed identity store with an in-memory working copy.
 
-    * Every read (search / match / counts / labels / gallery) is served from RAM -> no disk I/O
-      on the inference or dashboard path.
-    * Every write updates RAM immediately and is queued for a background writer thread,
-      which coalesces consecutive inserts into one `table.add()`.
-    * `defer_writes()` holds the queue back entirely (used while a video is processed)
-      and releases it as one batch afterwards.
+    Enforces `expected_dim` (512 by default for `best_model_head.pt`) and tracks
+    embedder provenance in `<table_name>.meta.json` inside `db_uri`.
     """
 
-    def __init__(self, db_uri: str = "database/lancedb", table_name: str = "identities") -> None:
-        self.db_uri     = db_uri
-        self.table_name = table_name
+    def __init__(
+        self,
+        db_uri: str = "database/lancedb",
+        table_name: str = DEFAULT_TABLE_NAME,
+        expected_dim: int = EMBED_DIM,
+        model_id: str = DEFAULT_MODEL_ID,
+    ) -> None:
+        self.db_uri       = db_uri
+        self.table_name   = table_name
+        self.expected_dim = int(expected_dim)
+        self.model_id     = model_id
+
+        self.threshold_confident = THRESHOLD_CONFIDENT
+        self.threshold_uncertain = THRESHOLD_UNCERTAIN
+        self.min_crop_sim        = MIN_CROP_SIM_DEFAULT
+        self._applied_base_thr: float | None = None
 
         # ---- in-memory working copy ----
-        self._lock      = threading.RLock()
-        self._embs      = np.empty((0, 0), np.float32)   # capacity x D (first _n rows valid)
-        self._ids       = np.empty(0, np.int32)
-        self._thumbs: list[str]   = []
-        self._row_uids: list[str] = []
-        self._n         = 0
+        self._lock        = threading.RLock()
+        self._embs        = np.empty((0, self.expected_dim), np.float32)
+        self._ids         = np.empty(0, np.int32)
+        self._thumbs: list[str]                = []
+        self._row_uids: list[str]              = []
+        self._n           = 0
         self._counts: Counter[int]             = Counter()
         self._uid_label: dict[int, str | None] = {}
         self._next_id_val = 1
@@ -78,7 +110,8 @@ class PersonDatabase:
         self._defer_depth      = 0
 
         os.makedirs(db_uri, exist_ok=True)
-        self.db    = lancedb.connect(db_uri)
+        self._meta_path = os.path.join(db_uri, f"{table_name}.meta.json")
+        self.db = lancedb.connect(db_uri)
         self.table = None
         if self.table_name in self.db.table_names():
             self.table = self.db.open_table(self.table_name)
@@ -88,13 +121,91 @@ class PersonDatabase:
         atexit.register(self.flush)
 
     # ------------------------------------------------------------------ #
+    #  Threshold calibration
+    # ------------------------------------------------------------------ #
+    def apply_model_threshold(self, base_threshold: float | None) -> None:
+        """Apply checkpoint val threshold unless explicitly overridden by env vars."""
+        if base_threshold is None or not np.isfinite(base_threshold):
+            return
+        with self._lock:
+            if self._applied_base_thr == float(base_threshold):
+                return
+            conf, unc, min_crop = derive_db_thresholds(base_threshold)
+            if not _ENV_CONF_SET:
+                self.threshold_confident = conf
+            if not _ENV_UNC_SET:
+                self.threshold_uncertain = unc
+            if not _ENV_CROP_SET:
+                self.min_crop_sim = min_crop
+            self._applied_base_thr = float(base_threshold)
+            print(
+                f"[db] Calibrated thresholds from ckpt val_thr={float(base_threshold):.4f} -> "
+                f"confident={self.threshold_confident:.4f}, uncertain={self.threshold_uncertain:.4f}, "
+                f"min_crop_sim={self.min_crop_sim:.4f}",
+                flush=True,
+            )
+
+    # ------------------------------------------------------------------ #
+    #  Metadata sidecar & validation
+    # ------------------------------------------------------------------ #
+    def _write_meta(self, dim: int, model_id: str | None = None) -> None:
+        meta = {"embedding_dim": int(dim), "model_id": model_id or self.model_id}
+        tmp = f"{self._meta_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+        os.replace(tmp, self._meta_path)
+
+    def _read_meta(self) -> dict | None:
+        if not os.path.isfile(self._meta_path):
+            return None
+        try:
+            with open(self._meta_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def _reset_mem_unlocked(self) -> None:
+        self._embs        = np.empty((0, self.expected_dim), np.float32)
+        self._ids         = np.empty(0, np.int32)
+        self._thumbs      = []
+        self._row_uids    = []
+        self._n           = 0
+        self._counts      = Counter()
+        self._uid_label   = {}
+        self._next_id_val = 1
+
+    # ------------------------------------------------------------------ #
     #  Startup load & schema upgrade
     # ------------------------------------------------------------------ #
     def _load_cache(self) -> None:
         if self.table.count_rows() == 0:
+            self._reset_mem_unlocked()
             return
         df = self.table.to_pandas()
-        embs   = _unit(np.stack(df["embedding"].to_numpy()))
+        embs = _unit(np.stack(df["embedding"].to_numpy()))
+
+        if embs.shape[1] != self.expected_dim:
+            raise ValueError(
+                f"LanceDB table '{self.table_name}' contains {embs.shape[1]}-d embeddings, "
+                f"but the current embedder expects {self.expected_dim}-d. "
+                f"Either use a new table name (default '{DEFAULT_TABLE_NAME}'), delete the old table, "
+                "or migrate thumbnails via db.reembed_all(embed_fn, source_table_name=...)."
+            )
+
+        meta = self._read_meta()
+        if meta is None:
+            print(
+                f"[db] WARNING: '{self.table_name}' has no meta.json sidecar; verify its "
+                f"{embs.shape[1]}-d embeddings were produced by {self.model_id}.",
+                flush=True,
+            )
+        elif meta.get("model_id") and meta.get("model_id") != self.model_id:
+            print(
+                f"[db] WARNING: '{self.table_name}' was created with '{meta['model_id']}', "
+                f"but current embedder is '{self.model_id}'. Consider re-embedding thumbnails.",
+                flush=True,
+            )
+
         ids    = df["id"].to_numpy(np.int32)
         thumbs = [t if isinstance(t, str) else "" for t in df["thumbnail"].tolist()]
 
@@ -110,6 +221,7 @@ class PersonDatabase:
         self._row_uids = row_uids
         self._n        = len(df)
         self._counts   = Counter(ids.tolist())
+        self._uid_label = {}
 
         for uid, label in zip(df["id"].tolist(), df["label"].tolist()):
             uid = int(uid)
@@ -138,15 +250,108 @@ class PersonDatabase:
                 for uid, thumb, emb, ruid in zip(ids.tolist(), thumbs, embs, row_uids)
             ]
             self.table = self.db.create_table(self.table_name, data=rows, schema=schema, mode="overwrite")
+            self._write_meta(dim)
+
+    def reembed_all(
+        self,
+        embed_fn,
+        source_table_name: str | None = None,
+        model_id: str | None = None,
+        batch_size: int = 64,
+    ) -> int:
+        """
+        Re-embed stored thumbnails into `self.table_name` using `embed_fn(list[PIL.Image]) -> np.ndarray`.
+        Use `source_table_name='identities'` to migrate from the old ONNX table without deleting it.
+        """
+        self.flush()
+        src_name = source_table_name or self.table_name
+        if src_name not in self.db.table_names():
+            raise FileNotFoundError(f"Source LanceDB table '{src_name}' not found in {self.db_uri}.")
+
+        src_table = self.db.open_table(src_name)
+        if src_table.count_rows() == 0:
+            return 0
+
+        df = src_table.to_pandas()
+        has_row_uid = "row_uid" in df.columns
+
+        valid_rows: list[tuple[int, str | None, str, str, Image.Image]] = []
+        skipped = 0
+        for row_idx in range(len(df)):
+            thumb = df["thumbnail"].iloc[row_idx]
+            if not isinstance(thumb, str) or not thumb:
+                skipped += 1
+                continue
+            uid = int(df["id"].iloc[row_idx])
+            raw_lbl = df["label"].iloc[row_idx]
+            lbl = raw_lbl.strip() if isinstance(raw_lbl, str) and raw_lbl.strip() else None
+            ruid = (
+                df["row_uid"].iloc[row_idx]
+                if has_row_uid and isinstance(df["row_uid"].iloc[row_idx], str) and df["row_uid"].iloc[row_idx]
+                else uuid.uuid4().hex
+            )
+            valid_rows.append((uid, lbl, thumb, ruid, b64_to_img(thumb)))
+
+        if not valid_rows:
+            print(f"[db] No valid thumbnails to re-embed in '{src_name}' (skipped={skipped}).", flush=True)
+            return 0
+
+        new_rows: list[dict] = []
+        for s in range(0, len(valid_rows), batch_size):
+            chunk = valid_rows[s:s + batch_size]
+            embs = _unit(embed_fn([r[4] for r in chunk]))
+            if embs.ndim != 2 or embs.shape[1] != self.expected_dim:
+                raise ValueError(
+                    f"embed_fn returned shape {embs.shape}, expected (*, {self.expected_dim})."
+                )
+            for (uid, lbl, thumb, ruid, _), emb in zip(chunk, embs):
+                new_rows.append({
+                    "id":        uid,
+                    "label":     lbl,
+                    "thumbnail": thumb,
+                    "embedding": emb.astype(np.float32).tolist(),
+                    "row_uid":   ruid,
+                })
+
+        schema = pa.schema([
+            pa.field("id",        pa.int32()),
+            pa.field("label",     pa.string()),
+            pa.field("thumbnail", pa.string()),
+            pa.field("embedding", pa.list_(pa.float32(), self.expected_dim)),
+            pa.field("row_uid",   pa.string()),
+        ])
+        with self._lock:
+            self.table = self.db.create_table(self.table_name, data=new_rows, schema=schema, mode="overwrite")
+            if model_id:
+                self.model_id = model_id
+            self._write_meta(self.expected_dim, self.model_id)
+            self._reset_mem_unlocked()
+            self._load_cache()
+
+        print(
+            f"[db] Re-embedded {len(new_rows)} rows from '{src_name}' -> '{self.table_name}' "
+            f"(dim={self.expected_dim}, skipped={skipped}).",
+            flush=True,
+        )
+        return len(new_rows)
 
     # ------------------------------------------------------------------ #
     #  In-memory primitives (call with lock held)
     # ------------------------------------------------------------------ #
-    def _append_mem(self, uid: int, emb: np.ndarray, thumb_b64: str, row_uid: str) -> np.ndarray:
+    def _validate_emb_dim(self, emb: np.ndarray) -> np.ndarray:
         emb = _unit(emb)
+        if emb.shape[-1] != self.expected_dim:
+            raise ValueError(
+                f"Embedding dim mismatch: got {emb.shape[-1]}-d, expected {self.expected_dim}-d "
+                f"for table '{self.table_name}'."
+            )
+        return emb
+
+    def _append_mem(self, uid: int, emb: np.ndarray, thumb_b64: str, row_uid: str) -> np.ndarray:
+        emb = self._validate_emb_dim(emb)
         if self._n == self._embs.shape[0]:
             cap  = max(1024, self._n * 2)
-            embs = np.empty((cap, emb.shape[0]), np.float32)
+            embs = np.empty((cap, self.expected_dim), np.float32)
             ids  = np.empty(cap, np.int32)
             if self._n:
                 embs[:self._n] = self._embs[:self._n]
@@ -276,6 +481,7 @@ class PersonDatabase:
                 pa.field("row_uid",   pa.string()),
             ])
             self.table = self.db.create_table(self.table_name, data=rows, schema=schema)
+            self._write_meta(dim)
         else:
             self.table.add(rows)
 
@@ -317,7 +523,7 @@ class PersonDatabase:
 
     def get_max_sims(self, uid: int, embs: np.ndarray) -> np.ndarray:
         """Per-crop max cosine similarity against all stored embeddings of `uid`."""
-        embs = _unit(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
+        embs = self._validate_emb_dim(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
         with self._lock:
             if self._n == 0 or len(embs) == 0:
                 return np.full(len(embs), -1.0, dtype=np.float32)
@@ -332,11 +538,15 @@ class PersonDatabase:
         exclude_uids: set[int] | list[int] | None = None,
     ) -> tuple[int | None, str | None, float | None]:
         """Single-query search with the confident / uncertain-vote logic (image mode)."""
+        q_emb = self._validate_emb_dim(emb)
         with self._lock:
             if self._n == 0:
                 return None, None, None
 
-            sims = self._embs[:self._n] @ _unit(emb)
+            thr_conf = self.threshold_confident
+            thr_unc = self.threshold_uncertain
+
+            sims = self._embs[:self._n] @ q_emb
             ids  = self._ids[:self._n]
             if exclude_uids:
                 sims = np.where(np.isin(ids, list(exclude_uids)), -np.inf, sims)
@@ -351,12 +561,12 @@ class PersonDatabase:
             best_sim = float(sims[top[0]])
             best_uid = int(ids[top[0]])
 
-            if best_sim >= THRESHOLD_CONFIDENT:
+            if best_sim >= thr_conf:
                 return best_uid, self._uid_label.get(best_uid), best_sim
-            if best_sim < THRESHOLD_UNCERTAIN:
+            if best_sim < thr_unc:
                 return None, None, best_sim
 
-            cand = [i for i in top if sims[i] >= THRESHOLD_UNCERTAIN]
+            cand = [i for i in top if sims[i] >= thr_unc]
             if not cand:
                 return None, None, best_sim
 
@@ -371,26 +581,29 @@ class PersonDatabase:
     def match_batch(
         self,
         embs: np.ndarray,
-        threshold: float = THRESHOLD_UNCERTAIN,
+        threshold: float | None = None,
         exclude_uids: set[int] | None = None,
     ) -> list[tuple[int | None, str | None, float | None]]:
         """
         Batched matching with a one-to-one constraint (a UID can be given to at most one query,
-        and never to a UID in `exclude_uids`). Returns [(uid, label, sim)] per query;
-        uid is None when nothing reached `threshold` (sim is then the best similarity seen).
+        and never to a UID in `exclude_uids`).
         """
         q = len(embs)
+        if q == 0:
+            return []
+        q_embs = self._validate_emb_dim(np.atleast_2d(embs))
         with self._lock:
-            if self._n == 0 or q == 0:
+            if self._n == 0:
                 return [(None, None, None)] * q
 
-            sims = _unit(embs) @ self._embs[:self._n].T
+            thr = self.threshold_uncertain if threshold is None else float(threshold)
+            sims = q_embs @ self._embs[:self._n].T
             ids  = self._ids[:self._n]
             if exclude_uids:
                 sims[:, np.isin(ids, list(exclude_uids))] = -1.0
             best = sims.max(axis=1)
 
-            qi, ri = np.nonzero(sims >= threshold)
+            qi, ri = np.nonzero(sims >= thr)
             pairs  = sorted(
                 zip(sims[qi, ri].tolist(), qi.tolist(), ids[ri].tolist()), reverse=True
             )
@@ -406,24 +619,23 @@ class PersonDatabase:
     def match_track(
         self,
         embs: np.ndarray,
-        threshold: float = THRESHOLD_UNCERTAIN,
+        threshold: float | None = None,
         exclude_uids: set[int] | None = None,
-        min_crop_sim: float = MIN_CROP_SIM_DEFAULT,
+        min_crop_sim: float | None = None,
     ) -> tuple[int | None, str | None, float | None, np.ndarray | None]:
         """
-        Matches ONE tracker ID (several crops of the same character) against the gallery.
-
-        Per stored identity: compares each query crop against the identity's L2-normalized
-        centroid (size-invariant, prevents single-linkage hub chaining), aggregates across crops
-        with the median, and requires every crop to clear `min_crop_sim`.
-
-        Returns (uid, label, score, per_crop_centroid_sims). uid is None when no identity clears
-        `threshold` and `min_crop_sim` (score is then the best median score seen, per_crop is None).
+        Matches ONE tracker ID (several crops of the same character) against the gallery
+        using L2-normalised per-identity centroids and median aggregation across crops.
         """
-        embs = _unit(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
+        if len(embs) == 0:
+            return None, None, None, None
+        q_embs = self._validate_emb_dim(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
         with self._lock:
-            if self._n == 0 or len(embs) == 0:
+            if self._n == 0:
                 return None, None, None, None
+
+            thr = self.threshold_uncertain if threshold is None else float(threshold)
+            crop_floor = self.min_crop_sim if min_crop_sim is None else float(min_crop_sim)
 
             ids        = self._ids[:self._n]
             order      = np.argsort(ids, kind="stable")
@@ -432,18 +644,18 @@ class PersonDatabase:
             uid_vals   = sorted_ids[starts]
 
             centroids = _unit(np.add.reduceat(self._embs[:self._n][order], starts, axis=0))
-            per_uid   = embs @ centroids.T                       # (M crops, U identities)
+            per_uid   = q_embs @ centroids.T
             if exclude_uids:
                 per_uid[:, np.isin(uid_vals, list(exclude_uids))] = -1.0
 
-            score = np.median(per_uid, axis=0)                   # robust to outlier crops
+            score = np.median(per_uid, axis=0)
             j     = int(np.argmax(score))
             best  = float(score[j])
-            if best < threshold:
+            if best < thr:
                 return None, None, best, None
 
             crop_sims = per_uid[:, j]
-            if float(crop_sims.min()) < min_crop_sim:
+            if float(crop_sims.min()) < crop_floor:
                 return None, None, best, None
 
             uid = int(uid_vals[j])
@@ -478,10 +690,7 @@ class PersonDatabase:
             }))
 
     def assign_label_and_merge(self, source_uid: int, new_label: str) -> tuple[int, int | None]:
-        """
-        Sets the label of `source_uid`; if another identity already has that label the two are
-        merged into the smaller id. Returns (final_uid, merged_away_uid | None).
-        """
+        """Sets the label of `source_uid`; merges into smaller id on label collision."""
         label = (new_label or "").strip()
         with self._lock:
             if not label or source_uid not in self._uid_label:
