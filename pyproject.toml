@@ -17,7 +17,7 @@ dependencies = [
     "pillow",
     "pyarrow",
     "spaces",
-    "torch",
+    "torch==2.13.0",
     "torchvision",
     "ultralytics",
 ]
