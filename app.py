@@ -15,10 +15,13 @@ import gradio as gr
 import numpy as np
 from PIL import Image, ImageOps
 
+import database as db_cfg
 import inference
 import video_inference
 from database import PersonDatabase
 from model import (
+    DETECTOR_HF_MODEL_REPO,
+    EMBEDDER_HF_MODEL_REPO,
     detect_gpu_profile,
     get_embedder_session,
     load_models_cpu,
@@ -26,9 +29,12 @@ from model import (
     run_embedder_batch,
 )
 
+SPACE_URL    = "https://huggingface.co/spaces/Be-Un-Merre-Human/Anime-Character-Detector"
+DETECTOR_URL = f"https://huggingface.co/{DETECTOR_HF_MODEL_REPO}"
+EMBEDDER_URL = f"https://huggingface.co/{EMBEDDER_HF_MODEL_REPO}"
 
 print("Initialising pipeline (CPU startup for ZeroGPU) …")
-detector, embedder_ckpt = load_models_cpu()
+detector, embedder_path = load_models_cpu()
 db = PersonDatabase()
 print("Ready. GPU resources are acquired on demand inside @spaces.GPU.")
 
@@ -38,7 +44,7 @@ VIDEO_HINT = "Upload a video and click **Run Detection** to process it frame-by-
 NO_METRICS = "Select a detection to see metrics."
 
 VIDEO_MIN_GPU_DURATION = 60
-VIDEO_MAX_GPU_DURATION = int(os.environ.get("ZEROGPU_VIDEO_MAX_DURATION", "180"))
+VIDEO_MAX_GPU_DURATION = 180
 
 
 def _count_label(n: int) -> str:
@@ -88,23 +94,23 @@ def _gpu_detect_image(orig_image: Image.Image):
             labels,
             np.empty((0, 0), dtype=np.float32),
             f"{profile.summary()} | embedder: skipped",
-            None,
         )
 
     crops = [orig_image.crop(tuple(float(v) for v in b)) for b in boxes]
-    embedder = get_embedder_session(embedder_ckpt, profile)
+    embedder = get_embedder_session(embedder_path, profile)
     embeddings = run_embedder_batch(embedder, crops, max_batch=profile.embed_batch)
-    provider = embedder.get_providers()[0]
-    thr_txt = f" | thr={embedder.threshold:.3f}" if embedder.threshold is not None else ""
-    info = f"{profile.summary()} | embedder: {provider} ({embedder.emb_dim}d{thr_txt})"
-    return boxes, scores, labels, embeddings, info, embedder.threshold
+    info = (
+        f"{profile.summary()} | embedder: {embedder.runtime} ({embedder.emb_dim}d | "
+        f"thr={db_cfg.THRESHOLD_CONFIDENT:.3f}/{db_cfg.THRESHOLD_UNCERTAIN:.3f})"
+    )
+    return boxes, scores, labels, embeddings, info
 
 
 @spaces.GPU(duration=_estimate_video_duration)
 def _gpu_track_video(path: str, blur_thr: float):
     profile = detect_gpu_profile()
     print(f"[video] {profile.summary()}")
-    embedder = get_embedder_session(embedder_ckpt, profile)
+    embedder = get_embedder_session(embedder_path, profile)
     return video_inference.track_and_embed_video(
         path, detector, embedder, blur_threshold=float(blur_thr), profile=profile
     )
@@ -154,10 +160,9 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
     if kind == "image":
         if orig_image is None:
             orig_image = _load_image(path)
-        boxes, scores, _labels, embeddings, gpu_info, embedder_thr = _gpu_detect_image(orig_image)
+        boxes, scores, _labels, embeddings, gpu_info = _gpu_detect_image(orig_image)
         draw_image, options, status, session = inference.finalize_detection(
             orig_image, boxes, scores, embeddings, db, session_det,
-            embedder_threshold=embedder_thr,
         )
         status = f"{status}  \n*({gpu_info})*"
         first = options[0][1] if options else None
@@ -178,11 +183,6 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         path, gpu_payload, db, progress_callback=progress_cb,
     )
     dim_txt = f"{stats['embedder_dim']}d" if stats.get("embedder_dim") else "?d"
-    thr_txt = (
-        f"{stats['embedder_threshold']:.3f}"
-        if stats.get("embedder_threshold") is not None
-        else "n/a"
-    )
     status = (
         "✓ **Video processing complete.**\n\n"
         f"- Identities in this video: **{len(uid_info)}**\n"
@@ -192,7 +192,9 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         f"- Tracking & embedding (GPU): {stats['track_seconds']:.1f}s · "
         f"matching & rendering (CPU): {stats['render_seconds']:.1f}s\n"
         f"- GPU: `{stats['gpu']}` · embedder: `{stats['embedder']}` "
-        f"({dim_txt}, thr={thr_txt}, batch={stats['embed_batch']}) · encoder: `{stats['encoder']}`\n\n"
+        f"({dim_txt}, reid_thr={stats['reid_threshold']:.3f}, "
+        f"min_crop={stats['min_crop_sim']:.3f}, batch={stats['embed_batch']}) · "
+        f"encoder: `{stats['encoder']}`\n\n"
         "New identities are being saved to the database in the background."
     )
     return keep, final_path, keep, keep, keep, keep, status
@@ -440,6 +442,11 @@ with gr.Blocks(title="Anime Character Detector") as demo:
     mgr_selected_row_uid = gr.State(None)
 
     gr.Markdown("# Anime Character Detector")
+    gr.Markdown(
+        f"[Space]({SPACE_URL}) · "
+        f"Detector: [`{DETECTOR_HF_MODEL_REPO}`]({DETECTOR_URL}) · "
+        f"Embedder: [`{EMBEDDER_HF_MODEL_REPO}`]({EMBEDDER_URL})"
+    )
 
     with gr.Tabs():
         # =================================================================== #
@@ -460,7 +467,7 @@ with gr.Blocks(title="Anime Character Detector") as demo:
                             blur_thr = gr.Slider(
                                 0, 500, value=video_inference.BLUR_THRESHOLD, step=5,
                                 label="Blur threshold (Variance of Laplacian)",
-                                info="Crops below this are never sent to DINOv3. Raise it if IDs are wrong; "
+                                info="Crops below this are never sent to the embedder. Raise it if IDs are wrong; "
                                      "lower it if too many boxes stay gray.",
                             )
                         btn_run = gr.Button("Run Detection", variant="primary")

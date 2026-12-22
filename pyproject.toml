@@ -19,7 +19,6 @@ dependencies = [
     "torch==2.13.0",
     "torchvision",
     "ultralytics",
-    "peft",
     "transformers>=4.56.0"
 ]
 

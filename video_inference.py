@@ -4,11 +4,11 @@ Video pipeline (ZeroGPU-friendly two-stage split)
 
     Stage 1  (inside @spaces.GPU — pure GPU, zero DB access, zero background worker threads)
     ┌────────────┐   frames   ┌───────────────────────────────┐  batched crops  ┌──────────────────┐
-    │ reader     │──────────▶ │ YOLO + tracker (GPU, ordered) │───────────────▶ │ DINOv3 PyTorch   │
+    │ reader     │──────────▶ │ YOLO + tracker (GPU, ordered) │───────────────▶ │ Embedder PyTorch │
     │ (decode)   │            │ + per-TID crop scoring        │  on flush       │ (AMP + batched)  │
     └────────────┘            └───────────────────────────────┘                 └──────────────────┘
                                          │                                              │
-                                         ▼ per-frame (TID, box) + covis                 ▼ embs + thumbs + ckpt thr
+                                         ▼ per-frame (TID, box) + covis                 ▼ embs + thumbs
 
     Stage 2  (main Gradio process, CPU — keeps PersonDatabase RAM state in sync & saves GPU quota)
     consensus medoid filter → centroid matching (with covis exclusions) → DB writes →
@@ -38,7 +38,6 @@ from model import (
     GPUProfile,
     YoloDetector,
     detect_gpu_profile,
-    get_embedder_session,
     run_embedder_batch,
 )
 
@@ -48,32 +47,29 @@ TRACKER_CFG               = "tracktrack.yaml"   # falls back to bytetrack.yaml i
 SCENE_CUT_THRESHOLD       = 32.0                # mean abs diff of 64x64 gray frames -> tracker reset
 
 # crop selection (per tracker ID)
-TOP_CROPS_PER_TRACK       = 4       # crops sent to DINOv3 per TID (3-4 recommended)
+TOP_CROPS_PER_TRACK       = 4       # crops sent to the embedder per TID (3-4 recommended)
 MIN_FRAME_GAP             = 8       # selected crops of one TID must be >= this many frames apart
 CAND_MIN_CONF             = 0.60    # detector confidence gate for a crop to be considered
 BLUR_THRESHOLD            = 50.0    # Laplacian-variance gate (UI slider overrides)
 BLUR_EVAL_SIZE            = 128
 MIN_CROP_SIDE             = 40      # px, shorter side of the crop
 SHARP_CAP                 = 400.0   # Laplacian variance at which the sharpness score saturates
-SIZE_CAP                  = 384.0   # sqrt(w*h) at which size score saturates (= best_model_head.pt input size)
+SIZE_CAP                  = 384.0   # sqrt(w*h) at which size score saturates (= Anime-Character-Embedder input size)
 W_CONF, W_SHARP, W_SIZE   = 0.45, 0.30, 0.25
 
-# when a TID is sent to DINOv3
+# when a TID is sent to the embedder
 ID_AFTER_FRAMES           = 60      # visible this long + full crop set -> close early
 TRACK_IDLE_FRAMES         = 60      # unseen this long -> close
 
-# identity matching & gallery admission (env-overridable; recalibrated from ckpt["threshold"] when unset)
-_ENV_REID_SET    = "VIDEO_REID_THRESHOLD" in os.environ
-_ENV_CROP_SET    = "VIDEO_MIN_CROP_SIM" in os.environ
-_ENV_INTRA_SET   = "VIDEO_INTRA_TRACK_MIN_SIM" in os.environ
-_ENV_ADD_MIN_SET = "VIDEO_ADD_EMB_MIN_SIM" in os.environ
-_ENV_ADD_MAX_SET = "VIDEO_ADD_EMB_MAX_SIM" in os.environ
-
-REID_SIMILARITY_THRESHOLD = float(os.environ.get("VIDEO_REID_THRESHOLD", "0.57"))
-MIN_CROP_SIM              = float(os.environ.get("VIDEO_MIN_CROP_SIM", "0.47"))
-INTRA_TRACK_MIN_SIM       = float(os.environ.get("VIDEO_INTRA_TRACK_MIN_SIM", "0.52"))
-ADD_EMB_MIN_SIM           = float(os.environ.get("VIDEO_ADD_EMB_MIN_SIM", "0.61"))
-ADD_EMB_MAX_SIM           = float(os.environ.get("VIDEO_ADD_EMB_MAX_SIM", "0.93"))
+# Identity matching & gallery admission thresholds (explicitly calibrated for
+# Be-Un-Merre-Human/Anime-Character-Embedder ft head 512d EMA:
+#   pos/neg mean cosine: 0.447 / 0.006 | val-transferred thr: 0.180 (bal-acc 86.47%)
+#   oracle thr: 0.198 (bal-acc 86.61%) | TAR@FAR0.001: 42.0%)
+REID_SIMILARITY_THRESHOLD = 0.230   # median crop-to-centroid match gate (val thr + 0.050)
+MIN_CROP_SIM              = 0.130   # per-crop floor vs centroid (val thr - 0.050)
+INTRA_TRACK_MIN_SIM       = 0.180   # intra-track medoid consensus gate (= val thr)
+ADD_EMB_MIN_SIM           = 0.270   # auto-enroll new crop into UID (reid thr + 0.040)
+ADD_EMB_MAX_SIM           = 0.900   # skip near-duplicate crops already in UID
 COVIS_MIN_FRAMES          = 5       # ignore transient <5-frame co-visibility glitches
 MAX_EMBS_PER_UID          = 64
 MAX_EMBED_BATCH           = 64      # fallback if no GPUProfile is supplied
@@ -120,36 +116,6 @@ def _get_video_pool() -> ThreadPoolExecutor:
                 _VIDEO_POOL = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
                 _VIDEO_POOL_PID = pid
     return _VIDEO_POOL
-
-
-def resolve_video_thresholds(embedder_threshold: float | None = None) -> dict[str, float]:
-    """Derive video Re-ID thresholds from checkpoint val threshold unless pinned by env vars."""
-    reid_thr = REID_SIMILARITY_THRESHOLD
-    min_crop = MIN_CROP_SIM
-    intra_thr = INTRA_TRACK_MIN_SIM
-    add_min = ADD_EMB_MIN_SIM
-    add_max = ADD_EMB_MAX_SIM
-
-    if embedder_threshold is not None and np.isfinite(embedder_threshold):
-        t = float(embedder_threshold)
-        if not _ENV_REID_SET:
-            reid_thr = float(np.clip(t + 0.05, t, 0.92))
-        if not _ENV_CROP_SET:
-            min_crop = float(np.clip(t - 0.05, 0.0, reid_thr))
-        if not _ENV_INTRA_SET:
-            intra_thr = float(np.clip(t, 0.0, 0.95))
-        if not _ENV_ADD_MIN_SET:
-            add_min = float(np.clip(reid_thr + 0.04, reid_thr + 1e-3, 0.95))
-        if not _ENV_ADD_MAX_SET:
-            add_max = max(add_min + 0.01, ADD_EMB_MAX_SIM)
-
-    return {
-        "reid_thr":  round(reid_thr, 4),
-        "min_crop":  round(min_crop, 4),
-        "intra_thr": round(intra_thr, 4),
-        "add_min":   round(add_min, 4),
-        "add_max":   round(min(0.96, add_max), 4),
-    }
 
 
 def get_colour_for_id(uid: int) -> tuple[int, int, int]:
@@ -382,7 +348,7 @@ def _extract(res, epoch: int):
 
 
 # --------------------------------------------------------------------------- #
-#  Stage 1 (ZeroGPU): YOLO + tracker -> batched DINOv3 embeddings + small thumbs
+#  Stage 1 (ZeroGPU): YOLO + tracker -> batched embeddings + small thumbs
 # --------------------------------------------------------------------------- #
 def track_and_embed_video(
     input_path: str,
@@ -562,22 +528,21 @@ def track_and_embed_video(
 
     track_seconds = time.perf_counter() - t0
     return {
-        "fps":                float(fps),
-        "frames":             frame_idx,
-        "frame_keys":         frame_keys,
-        "frame_boxes":        frame_boxes,
-        "covis":              covis,
-        "track_results":      track_results,
-        "all_track_count":    len(tracks),
-        "n_embedded":         n_embedded,
-        "track_seconds":      track_seconds,
-        "gpu_info":           profile.summary(),
-        "embedder_provider":  embedder_session.get_providers()[0],
-        "embedder_threshold": getattr(embedder_session, "threshold", None),
-        "embedder_dim":       getattr(embedder_session, "emb_dim", None),
-        "embedder_img_size":  getattr(embedder_session, "img_size", None),
-        "embedder_model_id":  getattr(embedder_session, "model_id", None),
-        "embed_batch":        embed_batch,
+        "fps":               float(fps),
+        "frames":            frame_idx,
+        "frame_keys":        frame_keys,
+        "frame_boxes":       frame_boxes,
+        "covis":             covis,
+        "track_results":     track_results,
+        "all_track_count":   len(tracks),
+        "n_embedded":        n_embedded,
+        "track_seconds":     track_seconds,
+        "gpu_info":          profile.summary(),
+        "embedder_runtime":  embedder_session.runtime,
+        "embedder_dim":      getattr(embedder_session, "emb_dim", None),
+        "embedder_img_size": getattr(embedder_session, "img_size", None),
+        "embedder_model_id": getattr(embedder_session, "model_id", None),
+        "embed_batch":       embed_batch,
     }
 
 
@@ -588,14 +553,7 @@ def _match_and_enroll_tracks(
     track_results: list[dict],
     covis: dict[int, dict[int, int]],
     db: PersonDatabase,
-    thr: dict[str, float],
 ) -> tuple[dict[int, tuple[int, str | None]], dict[int, dict]]:
-    reid_thr  = thr["reid_thr"]
-    min_crop  = thr["min_crop"]
-    intra_thr = thr["intra_thr"]
-    add_min   = thr["add_min"]
-    add_max   = thr["add_max"]
-
     key_info: dict[int, tuple[int, str | None]] = {}
     uid_info: dict[int, dict] = {}
     assigned_uid: dict[int, int] = {}
@@ -608,8 +566,8 @@ def _match_and_enroll_tracks(
             thumbs_b64 = rec["thumbs_b64"]
 
             S = embs @ embs.T
-            medoid = int(np.argmax((S >= intra_thr).sum(axis=1)))
-            inliers = sorted(i for i in range(len(embs)) if float(S[medoid, i]) >= intra_thr)
+            medoid = int(np.argmax((S >= INTRA_TRACK_MIN_SIM).sum(axis=1)))
+            inliers = sorted(i for i in range(len(embs)) if float(S[medoid, i]) >= INTRA_TRACK_MIN_SIM)
             if not inliers:
                 inliers = [medoid]
             is_pure = (len(inliers) == len(embs))
@@ -622,7 +580,7 @@ def _match_and_enroll_tracks(
             exclude = {assigned_uid[k] for k in neighbours if k in assigned_uid}
 
             matched_uid, label, score, per_crop = db.match_track(
-                in_embs, reid_thr, exclude, min_crop_sim=min_crop
+                in_embs, REID_SIMILARITY_THRESHOLD, exclude, min_crop_sim=MIN_CROP_SIM
             )
 
             if matched_uid is None:
@@ -631,19 +589,19 @@ def _match_and_enroll_tracks(
                 extra = (
                     [
                         i for i in range(1, len(in_embs))
-                        if float(in_embs[i] @ in_embs[0]) >= add_min
+                        if float(in_embs[i] @ in_embs[0]) >= ADD_EMB_MIN_SIM
                     ]
                     if is_pure else []
                 )
             else:
                 uid = matched_uid
                 kept = []
-                if is_pure and score is not None and score >= add_min:
+                if is_pure and score is not None and score >= ADD_EMB_MIN_SIM:
                     max_row_sims = db.get_max_sims(uid, in_embs)
                     extra = [
                         i for i in range(len(in_embs))
-                        if float(per_crop[i]) >= add_min
-                        and float(max_row_sims[i]) < add_max
+                        if float(per_crop[i]) >= ADD_EMB_MIN_SIM
+                        and float(max_row_sims[i]) < ADD_EMB_MAX_SIM
                     ]
                 else:
                     extra = []
@@ -652,7 +610,7 @@ def _match_and_enroll_tracks(
             for i in extra:
                 if db.get_embedding_count(uid) >= MAX_EMBS_PER_UID:
                     break
-                if kept and max(float(in_embs[i] @ k) for k in kept) >= add_max:
+                if kept and max(float(in_embs[i] @ k) for k in kept) >= ADD_EMB_MAX_SIM:
                     continue
                 db.add_embedding(uid, in_embs[i], pils[i])
                 kept.append(in_embs[i])
@@ -664,7 +622,8 @@ def _match_and_enroll_tracks(
                 print(
                     f"[reid] key={key} inliers={len(inliers)}/{len(embs)} pure={is_pure} "
                     f"matched={matched_uid} -> uid={uid} score={sc_s} per_crop={pc_s} "
-                    f"thr={reid_thr:.3f}/{min_crop:.3f} excl={sorted(exclude)} added={added}"
+                    f"thr={REID_SIMILARITY_THRESHOLD:.3f}/{MIN_CROP_SIM:.3f} "
+                    f"excl={sorted(exclude)} added={added}"
                 )
 
             assigned_uid[key] = uid
@@ -745,18 +704,13 @@ def identify_and_render_video(
     t_stage2 = time.perf_counter()
     out_path = _build_output_path(input_path)
 
-    embedder_threshold = gpu_payload.get("embedder_threshold")
-    if hasattr(db, "apply_model_threshold"):
-        db.apply_model_threshold(embedder_threshold)
-    thr = resolve_video_thresholds(embedder_threshold)
-
     def report(frac: float, msg: str, lo: float = PASS1_SHARE, hi: float = 1.0) -> None:
         if progress_callback:
             progress_callback(min(lo + (hi - lo) * frac, 0.99), msg)
 
     report(0.0, "Matching identities against database…")
     key_info, uid_info = _match_and_enroll_tracks(
-        gpu_payload["track_results"], gpu_payload["covis"], db, thr
+        gpu_payload["track_results"], gpu_payload["covis"], db
     )
 
     encoder = _render(
@@ -775,43 +729,22 @@ def identify_and_render_video(
     elapsed = track_seconds + render_seconds
 
     stats = {
-        "frames":             frames,
-        "seconds":            elapsed,
-        "fps":                frames / elapsed if elapsed > 0 else 0.0,
-        "track_seconds":      track_seconds,
-        "render_seconds":     render_seconds,
-        "tracks":             int(gpu_payload["all_track_count"]),
-        "tracks_labeled":     len(key_info),
-        "embedded":           int(gpu_payload["n_embedded"]),
-        "encoder":            encoder,
-        "gpu":                gpu_payload["gpu_info"],
-        "embedder":           gpu_payload["embedder_provider"],
-        "embedder_dim":       gpu_payload.get("embedder_dim"),
-        "embedder_threshold": thr["reid_thr"],
-        "embed_batch":        int(gpu_payload["embed_batch"]),
+        "frames":         frames,
+        "seconds":        elapsed,
+        "fps":            frames / elapsed if elapsed > 0 else 0.0,
+        "track_seconds":  track_seconds,
+        "render_seconds": render_seconds,
+        "tracks":         int(gpu_payload["all_track_count"]),
+        "tracks_labeled": len(key_info),
+        "embedded":       int(gpu_payload["n_embedded"]),
+        "encoder":        encoder,
+        "gpu":            gpu_payload["gpu_info"],
+        "embedder":       gpu_payload["embedder_runtime"],
+        "embedder_dim":   gpu_payload.get("embedder_dim"),
+        "reid_threshold": REID_SIMILARITY_THRESHOLD,
+        "min_crop_sim":   MIN_CROP_SIM,
+        "embed_batch":    int(gpu_payload["embed_batch"]),
     }
     if progress_callback:
         progress_callback(1.0, "Done")
     return out_path, uid_info, stats
-
-
-# --------------------------------------------------------------------------- #
-#  Backwards-compatible single entry point (non-ZeroGPU / CLI usage)
-# --------------------------------------------------------------------------- #
-def process_video(
-    input_path: str,
-    detector: YoloDetector,
-    embedder_session,
-    db: PersonDatabase,
-    blur_threshold: float = BLUR_THRESHOLD,
-    progress_callback=None,
-) -> tuple[str, dict, dict]:
-    profile = detect_gpu_profile()
-    if isinstance(embedder_session, str):
-        embedder_session = get_embedder_session(embedder_session, profile)
-    if progress_callback:
-        progress_callback(0.02, "Tracking & embedding…")
-    payload = track_and_embed_video(
-        input_path, detector, embedder_session, blur_threshold=blur_threshold, profile=profile
-    )
-    return identify_and_render_video(input_path, payload, db, progress_callback=progress_callback)
