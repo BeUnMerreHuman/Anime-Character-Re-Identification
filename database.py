@@ -34,7 +34,6 @@ def b64_to_img(b64_str: str) -> Image.Image:
 
 
 def _shrink(img: Image.Image) -> Image.Image:
-    """Small independent copy for storage (keeps the write queue light)."""
     t = img.convert("RGB")
     t.thumbnail((THUMB_MAX_SIDE, THUMB_MAX_SIDE))
     return t
@@ -46,24 +45,13 @@ def _unit(x) -> np.ndarray:
 
 
 class PersonDatabase:
-    """
-    LanceDB-backed identity store with an in-memory working copy.
-
-    * Every read (search / match / counts / labels / gallery) is served from RAM -> no disk I/O
-      on the inference or dashboard path.
-    * Every write updates RAM immediately and is queued for a background writer thread,
-      which coalesces consecutive inserts into one `table.add()`.
-    * `defer_writes()` holds the queue back entirely (used while a video is processed)
-      and releases it as one batch afterwards.
-    """
-
+    
     def __init__(self, db_uri: str = "database/lancedb", table_name: str = "identities") -> None:
         self.db_uri     = db_uri
         self.table_name = table_name
 
-        # ---- in-memory working copy ----
         self._lock      = threading.RLock()
-        self._embs      = np.empty((0, 0), np.float32)   # capacity x D (first _n rows valid)
+        self._embs      = np.empty((0, 0), np.float32)   
         self._ids       = np.empty(0, np.int32)
         self._thumbs: list[str]   = []
         self._row_uids: list[str] = []
@@ -72,7 +60,6 @@ class PersonDatabase:
         self._uid_label: dict[int, str | None] = {}
         self._next_id_val = 1
 
-        # ---- write-behind machinery ----
         self._ops: queue.Queue = queue.Queue()
         self._deferred: list   = []
         self._defer_depth      = 0
@@ -87,9 +74,7 @@ class PersonDatabase:
         threading.Thread(target=self._writer_loop, name="lancedb-writer", daemon=True).start()
         atexit.register(self.flush)
 
-    # ------------------------------------------------------------------ #
-    #  Startup load & schema upgrade
-    # ------------------------------------------------------------------ #
+
     def _load_cache(self) -> None:
         if self.table.count_rows() == 0:
             return
@@ -117,7 +102,6 @@ class PersonDatabase:
             self._uid_label[uid] = self._uid_label.get(uid) or valid
         self._next_id_val = int(ids.max()) + 1
 
-        # Ensure legacy tables have `row_uid` on disk for exact single-image deletion
         if not has_row_uid:
             dim = embs.shape[1]
             schema = pa.schema([
@@ -139,11 +123,15 @@ class PersonDatabase:
             ]
             self.table = self.db.create_table(self.table_name, data=rows, schema=schema, mode="overwrite")
 
-    # ------------------------------------------------------------------ #
-    #  In-memory primitives (call with lock held)
-    # ------------------------------------------------------------------ #
+
     def _append_mem(self, uid: int, emb: np.ndarray, thumb_b64: str, row_uid: str) -> np.ndarray:
         emb = _unit(emb)
+        if emb.ndim != 1:
+            raise ValueError(f"Expected 1D embedding vector, got shape {emb.shape}.")
+        if self._n > 0 and emb.shape[0] != self._embs.shape[1]:
+            raise ValueError(
+                f"Embedding dimension mismatch: DB expects {self._embs.shape[1]}, got {emb.shape[0]}."
+            )
         if self._n == self._embs.shape[0]:
             cap  = max(1024, self._n * 2)
             embs = np.empty((cap, emb.shape[0]), np.float32)
@@ -162,7 +150,6 @@ class PersonDatabase:
         return emb
 
     def _compact_mem(self, keep_mask: np.ndarray) -> None:
-        """Compact parallel RAM arrays using boolean `keep_mask` of length `self._n`."""
         new_n = int(keep_mask.sum())
         if new_n > 0:
             self._embs[:new_n] = self._embs[:self._n][keep_mask]
@@ -175,9 +162,6 @@ class PersonDatabase:
         for u in empty_uids:
             self._uid_label.pop(u, None)
 
-    # ------------------------------------------------------------------ #
-    #  Write-behind
-    # ------------------------------------------------------------------ #
     def _enqueue(self, op: tuple) -> None:
         with self._lock:
             if self._defer_depth:
@@ -187,7 +171,6 @@ class PersonDatabase:
 
     @contextmanager
     def defer_writes(self):
-        """No DB I/O at all inside this block; everything is released as one batch on exit."""
         with self._lock:
             self._defer_depth += 1
         try:
@@ -201,7 +184,6 @@ class PersonDatabase:
                     self._deferred.clear()
 
     def flush(self) -> None:
-        """Block until every queued write has hit disk (also runs at interpreter exit)."""
         with self._lock:
             for op in self._deferred:
                 self._ops.put(op)
@@ -279,9 +261,6 @@ class PersonDatabase:
         else:
             self.table.add(rows)
 
-    # ------------------------------------------------------------------ #
-    #  Reads (RAM only)
-    # ------------------------------------------------------------------ #
     def get_embedding_count(self, uid: int) -> int:
         with self._lock:
             return int(self._counts.get(uid, 0))
@@ -295,7 +274,6 @@ class PersonDatabase:
             return sorted({l for l in self._uid_label.values() if l and l.strip()})
 
     def list_identities(self) -> list[dict]:
-        """Returns sorted summary dicts for all identities in RAM."""
         with self._lock:
             return [
                 {
@@ -307,7 +285,6 @@ class PersonDatabase:
             ]
 
     def get_identity_images(self, uid: int) -> list[tuple[str, Image.Image]]:
-        """Returns [(row_uid, PIL.Image), ...] for all stored crops of `uid`."""
         with self._lock:
             if self._n == 0 or uid not in self._uid_label:
                 return []
@@ -316,7 +293,6 @@ class PersonDatabase:
         return [(ruid, b64_to_img(b64)) for ruid, b64 in pairs]
 
     def get_max_sims(self, uid: int, embs: np.ndarray) -> np.ndarray:
-        """Per-crop max cosine similarity against all stored embeddings of `uid`."""
         embs = _unit(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
         with self._lock:
             if self._n == 0 or len(embs) == 0:
@@ -331,7 +307,6 @@ class PersonDatabase:
         emb: np.ndarray,
         exclude_uids: set[int] | list[int] | None = None,
     ) -> tuple[int | None, str | None, float | None]:
-        """Single-query search with the confident / uncertain-vote logic (image mode)."""
         with self._lock:
             if self._n == 0:
                 return None, None, None
@@ -374,11 +349,6 @@ class PersonDatabase:
         threshold: float = THRESHOLD_UNCERTAIN,
         exclude_uids: set[int] | None = None,
     ) -> list[tuple[int | None, str | None, float | None]]:
-        """
-        Batched matching with a one-to-one constraint (a UID can be given to at most one query,
-        and never to a UID in `exclude_uids`). Returns [(uid, label, sim)] per query;
-        uid is None when nothing reached `threshold` (sim is then the best similarity seen).
-        """
         q = len(embs)
         with self._lock:
             if self._n == 0 or q == 0:
@@ -410,16 +380,7 @@ class PersonDatabase:
         exclude_uids: set[int] | None = None,
         min_crop_sim: float = MIN_CROP_SIM_DEFAULT,
     ) -> tuple[int | None, str | None, float | None, np.ndarray | None]:
-        """
-        Matches ONE tracker ID (several crops of the same character) against the gallery.
-
-        Per stored identity: compares each query crop against the identity's L2-normalized
-        centroid (size-invariant, prevents single-linkage hub chaining), aggregates across crops
-        with the median, and requires every crop to clear `min_crop_sim`.
-
-        Returns (uid, label, score, per_crop_centroid_sims). uid is None when no identity clears
-        `threshold` and `min_crop_sim` (score is then the best median score seen, per_crop is None).
-        """
+        
         embs = _unit(np.atleast_2d(np.asarray(embs, dtype=np.float32)))
         with self._lock:
             if self._n == 0 or len(embs) == 0:
@@ -432,11 +393,11 @@ class PersonDatabase:
             uid_vals   = sorted_ids[starts]
 
             centroids = _unit(np.add.reduceat(self._embs[:self._n][order], starts, axis=0))
-            per_uid   = embs @ centroids.T                       # (M crops, U identities)
+            per_uid   = embs @ centroids.T                    
             if exclude_uids:
                 per_uid[:, np.isin(uid_vals, list(exclude_uids))] = -1.0
 
-            score = np.median(per_uid, axis=0)                   # robust to outlier crops
+            score = np.median(per_uid, axis=0)                
             j     = int(np.argmax(score))
             best  = float(score[j])
             if best < threshold:
@@ -449,9 +410,6 @@ class PersonDatabase:
             uid = int(uid_vals[j])
             return uid, self._uid_label.get(uid), best, crop_sims.copy()
 
-    # ------------------------------------------------------------------ #
-    #  Writes & Management (RAM now, disk later)
-    # ------------------------------------------------------------------ #
     def create_identity(self, emb: np.ndarray, thumbnail: Image.Image) -> int:
         thumb_b64 = img_to_b64(_shrink(thumbnail))
         row_uid   = uuid.uuid4().hex
@@ -478,10 +436,7 @@ class PersonDatabase:
             }))
 
     def assign_label_and_merge(self, source_uid: int, new_label: str) -> tuple[int, int | None]:
-        """
-        Sets the label of `source_uid`; if another identity already has that label the two are
-        merged into the smaller id. Returns (final_uid, merged_away_uid | None).
-        """
+
         label = (new_label or "").strip()
         with self._lock:
             if not label or source_uid not in self._uid_label:
@@ -502,7 +457,6 @@ class PersonDatabase:
             return keep, drop
 
     def rename_identity(self, uid: int, new_label: str | None) -> tuple[bool, str]:
-        """Updates or clears the label of `uid` without silently merging another identity."""
         clean = (new_label or "").strip() or None
         with self._lock:
             if uid not in self._uid_label:
@@ -522,7 +476,6 @@ class PersonDatabase:
             return True, f"✓ Cleared label for **ID {uid}** (now unlabeled)."
 
     def merge_identities(self, source_uid: int, target_uid: int) -> tuple[bool, str]:
-        """Merges all embeddings of `source_uid` into `target_uid`."""
         with self._lock:
             if source_uid not in self._uid_label or target_uid not in self._uid_label:
                 return False, "Select valid source and target identities to merge."
@@ -547,7 +500,6 @@ class PersonDatabase:
             )
 
     def delete_identity(self, uid: int) -> int:
-        """Deletes `uid` and all of its stored embeddings/thumbnails."""
         with self._lock:
             if uid not in self._uid_label:
                 return 0
@@ -560,10 +512,6 @@ class PersonDatabase:
             return removed
 
     def delete_image(self, row_uid: str) -> tuple[bool, int | None, bool]:
-        """
-        Deletes a single stored embedding/thumbnail by `row_uid`.
-        Returns (deleted, affected_uid, identity_was_also_removed).
-        """
         with self._lock:
             try:
                 idx = self._row_uids.index(row_uid)

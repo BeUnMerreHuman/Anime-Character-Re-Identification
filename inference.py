@@ -16,7 +16,7 @@ def _get_font(size: int = 16):
 def _display_name(det: dict, key: str) -> str:
     if det.get("name"):
         return det["name"]
-    if det.get("uid"):
+    if det.get("uid") is not None:
         return f"ID: {det['uid']}"
     return f"ID: New_{key.rsplit('_', 1)[-1]}"
 
@@ -49,7 +49,7 @@ def perform_detection(
     if original_image is None:
         return None, [], "Upload an image first.", session_det
 
-    boxes, scores, _ = run_detector(detector, original_image)      # boxes already clipped
+    boxes, scores, _ = run_detector(detector, original_image)  
     if len(boxes) == 0:
         return original_image.copy(), [], "No characters detected.", {}
 
@@ -58,7 +58,7 @@ def perform_detection(
 
     new_session: dict = {}
     for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
-        uid, name, sim = db.search(emb)                            # RAM lookup
+        uid, name, sim = db.search(emb)                            
         new_session[f"Detection_{idx}"] = {
             "emb":        emb,
             "thumbnail":  crop,
@@ -68,7 +68,7 @@ def perform_detection(
             "similarity": sim,
             "score":      float(score),
             "is_known":   uid is not None,
-            "saved":      False,       # becomes True once this embedding is stored in the DB
+            "saved":      False,       
         }
 
     draw_image, options = _render(original_image, new_session)
@@ -133,7 +133,7 @@ def save_and_update_label(choice_key: str, session_det: dict, db, new_label: str
         msg = f"✓ Created new ID {uid}."
     else:
         uid = det["uid"]
-        if not det.get("saved"):                      # don't store the same embedding twice
+        if not det.get("saved"):                 
             db.add_embedding(uid, det["emb"], det["thumbnail"])
             det["saved"] = True
         msg = f"✓ Updated embeddings for ID {uid} ({db.get_embedding_count(uid)} total)."
@@ -142,7 +142,7 @@ def save_and_update_label(choice_key: str, session_det: dict, db, new_label: str
     if label:
         final_uid, merged_away = db.assign_label_and_merge(uid, label)
         affected = {u for u in (uid, merged_away) if u is not None}
-        for d in session_det.values():                # keep every detection on this image consistent
+        for d in session_det.values():              
             if d.get("uid") in affected:
                 d["uid"], d["name"] = final_uid, label
         msg += f" Label set to '{label}'."
