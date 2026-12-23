@@ -10,9 +10,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import torchvision.transforms as T
+from huggingface_hub import hf_hub_download, list_repo_files, snapshot_download
+from huggingface_hub.errors import EntryNotFoundError
 from PIL import Image
 from transformers import AutoModel
 from ultralytics import YOLO
+
+DETECTOR_REPO_ID = "Be-Un-Merre-Human/Anime-Character-Detector"
+DETECTOR_FILENAME = "best.pt"
+EMBEDDER_REPO_ID = "Be-Un-Merre-Human/Anime-Character-Embedder"
 
 _POOL: ThreadPoolExecutor | None = None
 _POOL_PID: int | None = None
@@ -20,6 +26,91 @@ _POOL_PID: int | None = None
 _ID_COUNTER = itertools.count()
 _DETECTORS: dict[str, Detector] = {}
 _EMBEDDERS: dict[str, Embedder] = {}
+
+
+def _normalize_repo_id(repo_or_url: str) -> str:
+    s = repo_or_url.strip().rstrip("/")
+    for prefix in ("https://huggingface.co/", "http://huggingface.co/"):
+        if s.startswith(prefix):
+            return s[len(prefix):]
+    return s
+
+
+def _find_detector_filename(
+    repo_id: str,
+    preferred: str,
+    token: str | None = None,
+) -> str:
+    pt_files = [
+        f
+        for f in list_repo_files(repo_id=repo_id, repo_type="model", token=token)
+        if f.endswith(".pt")
+    ]
+    if preferred in pt_files:
+        return preferred
+    basename_matches = [f for f in pt_files if os.path.basename(f) == preferred]
+    if len(basename_matches) == 1:
+        return basename_matches[0]
+    if len(pt_files) == 1:
+        return pt_files[0]
+    raise FileNotFoundError(
+        f"Could not uniquely locate '{preferred}' in '{repo_id}'. "
+        f"Available .pt files: {pt_files}"
+    )
+
+
+def download_detector_weights(
+    source: str = DETECTOR_REPO_ID,
+    filename: str = DETECTOR_FILENAME,
+    local_files_only: bool = False,
+    token: str | None = None,
+) -> str:
+    """Return a local path to detector weights, downloading from HF Hub if needed."""
+    if os.path.isfile(source):
+        return source
+    if source.endswith(".pt") or source.startswith(("./", "../", "/")):
+        raise FileNotFoundError(f"Local detector weights not found: {source}")
+
+    repo_id = _normalize_repo_id(source)
+    try:
+        return hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            repo_type="model",
+            local_files_only=local_files_only,
+            token=token,
+        )
+    except EntryNotFoundError:
+        if local_files_only:
+            raise
+        resolved_filename = _find_detector_filename(repo_id, filename, token=token)
+        return hf_hub_download(
+            repo_id=repo_id,
+            filename=resolved_filename,
+            repo_type="model",
+            local_files_only=False,
+            token=token,
+        )
+
+
+def download_embedder(
+    source: str = EMBEDDER_REPO_ID,
+    local_files_only: bool = False,
+    token: str | None = None,
+) -> str:
+    """Return a local directory for the embedder repo, downloading from HF Hub if needed."""
+    if os.path.isdir(source):
+        return source
+    if source.startswith(("./", "../", "/")):
+        raise FileNotFoundError(f"Local embedder directory not found: {source}")
+
+    repo_id = _normalize_repo_id(source)
+    return snapshot_download(
+        repo_id=repo_id,
+        repo_type="model",
+        local_files_only=local_files_only,
+        token=token,
+    )
 
 
 def _get_pool() -> ThreadPoolExecutor:
@@ -208,20 +299,37 @@ def run_detector(
 
 
 def load_pipeline(
-    detector_weights: str = "models/best.pt",
-    embedder_path: str = "models/embedder",
+    detector_weights: str = DETECTOR_REPO_ID,
+    detector_filename: str = DETECTOR_FILENAME,
+    embedder_path: str = EMBEDDER_REPO_ID,
     local_files_only: bool = False,
+    token: str | None = None,
 ):
-    detector = Detector(detector_weights)
-    embedder = Embedder(
+    print(f"Downloading detector from {detector_weights} …")
+    resolved_detector = download_detector_weights(
+        detector_weights,
+        filename=detector_filename,
+        local_files_only=local_files_only,
+        token=token,
+    )
+    print(f"Downloading embedder from {embedder_path} …")
+    resolved_embedder = download_embedder(
         embedder_path,
+        local_files_only=local_files_only,
+        token=token,
+    )
+
+    detector = Detector(resolved_detector)
+    embedder = Embedder(
+        resolved_embedder,
         device=detector.device,
         local_files_only=local_files_only,
     )
 
-    print(f"Detector: YOLO loaded on cpu (inference device={detector.device})")
+    print(f"Detector: YOLO loaded on cpu from {resolved_detector} (inference device={detector.device})")
     print(
-        f"Embedder: Transformers loaded on cpu (inference device={embedder.device}, "
+        f"Embedder: Transformers loaded on cpu from {resolved_embedder} "
+        f"(inference device={embedder.device}, "
         f"img_size={embedder.config.img_size}, threshold={embedder.threshold})"
     )
     return detector, embedder
