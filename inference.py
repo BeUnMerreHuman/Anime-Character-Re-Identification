@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import spaces
 import numpy as np
+import torch
 from PIL import Image, ImageDraw, ImageFont
 
-import database as db_cfg
-from model import run_detector, run_embedder_batch
+from model import _DETECTORS, _EMBEDDERS, _get_pool
+from database import THRESHOLD_CONFIDENT, THRESHOLD_UNCERTAIN, MIN_EMBEDDINGS_UNCERTAIN
+
+_DETECT_EMBED_GPU_DURATION = 30 
 
 
 def _get_font(size: int = 16):
@@ -40,68 +44,47 @@ def _render(original_image: Image.Image, session_det: dict) -> tuple[Image.Image
     return draw_image, options
 
 
-def finalize_detection(
-    original_image: Image.Image,
-    boxes: np.ndarray,
-    scores: np.ndarray,
-    embeddings: np.ndarray,
-    db,
-    session_det: dict,
-) -> tuple[Image.Image | None, list, str, dict]:
-    """CPU-side DB matching and annotation (runs in main Gradio process outside @spaces.GPU)."""
-    if original_image is None:
-        return None, [], "Upload an image first.", session_det
-
+def _detect_and_embed_core(
+    rgb_np: np.ndarray,
+    detector,
+    embedder,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run detection + batched embedding synchronously with no DB access."""
+    rgb_pil = Image.fromarray(rgb_np)
+    boxes, scores, _ = detector._predict_on_device(rgb_pil)
     if len(boxes) == 0:
-        return original_image.copy(), [], "No characters detected.", {}
+        return boxes, scores, np.empty((0, 0), np.float32)
 
-    thr_conf = float(getattr(db, "threshold_confident", db_cfg.THRESHOLD_CONFIDENT))
-    thr_unc = float(getattr(db, "threshold_uncertain", db_cfg.THRESHOLD_UNCERTAIN))
+    crops = [rgb_pil.crop(tuple(float(v) for v in b)) for b in boxes]
+    prepped = list(_get_pool().map(embedder._prep_crop, crops))
+    stacked_np = torch.stack(prepped).numpy()
+    del prepped, crops
 
-    # Best-first one-to-one matching so two detections in the same frame cannot share a UID
-    used_uids: set[int] = set()
-    matches: dict[int, tuple[int | None, str | None, float | None]] = {}
-    remaining = list(range(len(embeddings)))
-    while remaining:
-        round_results = {
-            idx: db.search(embeddings[idx], exclude_uids=used_uids)
-            for idx in remaining
-        }
-        matched = [
-            (sim, idx, uid, name)
-            for idx, (uid, name, sim) in round_results.items()
-            if uid is not None and sim is not None
-        ]
-        if not matched:
-            for idx, res in round_results.items():
-                matches[idx] = res
-            break
-        best_sim, best_idx, best_uid, best_name = max(matched, key=lambda x: (x[0], -x[1]))
-        matches[best_idx] = (best_uid, best_name, best_sim)
-        used_uids.add(best_uid)
-        remaining.remove(best_idx)
+    embeddings = embedder._forward_on_device(stacked_np)
+    return boxes, scores, embeddings
 
-    crops = [original_image.crop(tuple(float(v) for v in b)) for b in boxes]
-    new_session: dict = {}
-    for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
-        uid, name, sim = matches.get(idx, (None, None, None))
-        new_session[f"Detection_{idx}"] = {
-            "emb":           emb,
-            "thumbnail":     crop,
-            "bbox":          [float(v) for v in box],
-            "uid":           uid,
-            "name":          name,
-            "similarity":    sim,
-            "score":         float(score),
-            "is_known":      uid is not None,
-            "saved":         False,
-            "manual":        False,
-            "thr_confident": thr_conf,
-            "thr_uncertain": thr_unc,
-        }
 
-    draw_image, options = _render(original_image, new_session)
-    return draw_image, options, f"{len(options)} character(s) detected.", new_session
+@spaces.GPU(duration=_DETECT_EMBED_GPU_DURATION)
+def _detect_and_embed_gpu(
+    rgb_np: np.ndarray,
+    detector_key: str,
+    embedder_key: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if detector_key not in _DETECTORS:
+        raise KeyError(
+            f"Detector '{detector_key}' not found in ZeroGPU worker. "
+            "Call load_pipeline() / construct Detector at startup before demo.launch()."
+        )
+    if embedder_key not in _EMBEDDERS:
+        raise KeyError(
+            f"Embedder '{embedder_key}' not found in ZeroGPU worker. "
+            "Call load_pipeline() / construct Embedder at startup before demo.launch()."
+        )
+    return _detect_and_embed_core(
+        rgb_np,
+        _DETECTORS[detector_key],
+        _EMBEDDERS[embedder_key],
+    )
 
 
 def perform_detection(
@@ -114,13 +97,46 @@ def perform_detection(
     if original_image is None:
         return None, [], "Upload an image first.", session_det
 
-    boxes, scores, _ = run_detector(detector, original_image)
+    # Convert to RGB NumPy on CPU before entering ZeroGPU
+    rgb_pil = original_image.convert("RGB")
+    rgb_np = np.ascontiguousarray(np.asarray(rgb_pil, dtype=np.uint8))
+
+    use_gpu = str(detector.device) != "cpu" or str(embedder_session.device) != "cpu"
+    if use_gpu:
+        boxes, scores, embeddings = _detect_and_embed_gpu(
+            rgb_np,
+            detector._key,
+            embedder_session._key,
+        )
+    else:
+        boxes, scores, embeddings = _detect_and_embed_core(
+            rgb_np,
+            detector,
+            embedder_session,
+        )
+
     if len(boxes) == 0:
         return original_image.copy(), [], "No characters detected.", {}
 
-    crops = [original_image.crop(tuple(float(v) for v in b)) for b in boxes]
-    embeddings = run_embedder_batch(embedder_session, crops)
-    return finalize_detection(original_image, boxes, scores, embeddings, db, session_det)
+    # Cropping thumbnails, LanceDB search, and annotation stay strictly on CPU
+    crops = [rgb_pil.crop(tuple(float(v) for v in b)) for b in boxes]
+    new_session: dict = {}
+    for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
+        uid, name, sim = db.search(emb)
+        new_session[f"Detection_{idx}"] = {
+            "emb":        emb,
+            "thumbnail":  crop,
+            "bbox":       [float(v) for v in box],
+            "uid":        uid,
+            "name":       name,
+            "similarity": sim,
+            "score":      float(score),
+            "is_known":   uid is not None,
+            "saved":      False,
+        }
+
+    draw_image, options = _render(original_image, new_session)
+    return draw_image, options, f"{len(options)} character(s) detected.", new_session
 
 
 def redraw_image_from_state(original_image: Image.Image, session_det: dict) -> tuple[Image.Image, list]:
@@ -138,33 +154,21 @@ def get_detection_metrics(choice_key: str, session_det: dict) -> tuple[str | Non
 
     score_pct = int(det["score"] * 100)
     sim_val = f"{det['similarity']:.3f}" if det["similarity"] is not None else "N/A"
-    thr_conf = float(det.get("thr_confident", db_cfg.THRESHOLD_CONFIDENT))
-    thr_unc = float(det.get("thr_uncertain", db_cfg.THRESHOLD_UNCERTAIN))
-    thr_txt = f"≥{thr_conf:.3f} confident / ≥{thr_unc:.3f}+{db_cfg.MIN_EMBEDDINGS_UNCERTAIN} embs uncertain"
 
     if det["is_known"]:
-        if det.get("manual"):
-            metrics = (
-                f"**Assigned ID {det['uid']}** *(manual)* — "
-                f"Confidence: {score_pct}% | Prior Best Similarity: {sim_val} | "
-                f"Threshold: {thr_txt}"
-            )
-        else:
-            zone = (
-                "confident"
-                if det["similarity"] is not None and det["similarity"] >= thr_conf
-                else "uncertain (voted)"
-            )
-            metrics = (
-                f"**Matched ID {det['uid']}** *(zone: {zone})* — "
-                f"Confidence: {score_pct}% | Similarity: {sim_val} | "
-                f"Threshold: {thr_txt}"
-            )
-    else:
-        metrics = (
-            f"**No Match (New Character)** — Confidence: {score_pct}% | "
-            f"Best Similarity: {sim_val} | Threshold: {thr_txt}"
+        zone = (
+            "confident"
+            if det["similarity"] is not None and det["similarity"] >= THRESHOLD_CONFIDENT
+            else "uncertain (voted)"
         )
+        metrics = (
+            f"**Matched ID {det['uid']}** *(zone: {zone})* — "
+            f"Confidence: {score_pct}% | Similarity: {sim_val} | "
+            f"Threshold: ≥{THRESHOLD_CONFIDENT} confident / "
+            f"≥{THRESHOLD_UNCERTAIN}+{MIN_EMBEDDINGS_UNCERTAIN} embs uncertain"
+        )
+    else:
+        metrics = f"**No Match (New Character)** — Confidence: {score_pct}% | Best Similarity: {sim_val}"
     return metrics, det.get("thumbnail")
 
 
@@ -176,7 +180,7 @@ def assign_identity(choice_key: str, session_det: dict, db) -> tuple[str, dict, 
         return "Invalid selection.", session_det, False
 
     uid = db.create_identity(det["emb"], det["thumbnail"])
-    det.update({"uid": uid, "is_known": True, "name": None, "saved": True, "manual": True})
+    det.update({"uid": uid, "is_known": True, "name": None, "saved": True})
     return f"✓ Assigned new ID {uid} to this detection.", session_det, True
 
 
@@ -187,65 +191,26 @@ def save_and_update_label(choice_key: str, session_det: dict, db, new_label: str
     if not det:
         return "Invalid selection.", session_det, False
 
-    label = (new_label or "").strip()
-
     if not det["is_known"]:
         uid = db.create_identity(det["emb"], det["thumbnail"])
-        det.update({"uid": uid, "is_known": True, "saved": True, "manual": True})
+        det.update({"uid": uid, "is_known": True, "saved": True})
         msg = f"✓ Created new ID {uid}."
     else:
         uid = det["uid"]
-        # Guard against stale sessions after deletions or merges in Tab 2
-        if uid is None or db.get_embedding_count(uid) == 0:
-            for d in session_det.values():
-                if d.get("uid") == uid:
-                    d.update({
-                        "uid": None,
-                        "name": None,
-                        "is_known": False,
-                        "saved": False,
-                        "manual": False,
-                    })
-            return (
-                f"⚠ ID {uid} no longer exists in the database (deleted or merged). "
-                "Detection reset to unmatched — click **Save Identity** or **Assign New ID** to save it.",
-                session_det,
-                True,
-            )
-
-        current_label = (db.get_label(uid) or "").strip()
-        # Prevent a false match + relabel from polluting ID A and silently merging with ID B
-        if label and current_label and label != current_label:
-            return (
-                f"⚠ This detection matched **ID {uid} ('{current_label}')**, not **'{label}'**. "
-                "Click **Assign New ID** first if this is a different character, "
-                f"or rename **ID {uid}** in the **Identity Manager** tab.",
-                session_det,
-                False,
-            )
-
         if not det.get("saved"):
             db.add_embedding(uid, det["emb"], det["thumbnail"])
             det["saved"] = True
-            msg = f"✓ Updated embeddings for ID {uid} ({db.get_embedding_count(uid)} total)."
-        else:
-            msg = f"✓ ID {uid} already saved ({db.get_embedding_count(uid)} total)."
+        msg = f"✓ Updated embeddings for ID {uid} ({db.get_embedding_count(uid)} total)."
 
-        if current_label:
-            for d in session_det.values():
-                if d.get("uid") == uid:
-                    d["name"] = current_label
-
+    label = (new_label or "").strip()
     if label:
-        active_label = (db.get_label(uid) or "").strip()
-        if active_label != label:
-            final_uid, merged_away = db.assign_label_and_merge(uid, label)
-            affected = {u for u in (uid, merged_away) if u is not None}
-            for d in session_det.values():
-                if d.get("uid") in affected:
-                    d["uid"], d["name"] = final_uid, label
-            msg += f" Label set to '{label}'."
-            if merged_away is not None:
-                msg += f" Merged into ID {final_uid}."
+        final_uid, merged_away = db.assign_label_and_merge(uid, label)
+        affected = {u for u in (uid, merged_away) if u is not None}
+        for d in session_det.values():
+            if d.get("uid") in affected:
+                d["uid"], d["name"] = final_uid, label
+        msg += f" Label set to '{label}'."
+        if merged_away is not None:
+            msg += f" Merged into ID {final_uid}."
 
     return msg, session_det, True

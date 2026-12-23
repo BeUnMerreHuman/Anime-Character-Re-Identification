@@ -1,50 +1,30 @@
+import spaces
+
 import os
+import time
 
-try:
-    import spaces
-except ImportError:
-    class _FallbackSpaces:
-        @staticmethod
-        def GPU(fn=None, **_kwargs):
-            if fn is not None:
-                return fn
-            return lambda f: f
-    spaces = _FallbackSpaces()
-
+import cv2
 import gradio as gr
 import numpy as np
 from PIL import Image, ImageOps
 
-import database as db_cfg
 import inference
 import video_inference
 from database import PersonDatabase
-from model import (
-    DETECTOR_HF_MODEL_REPO,
-    EMBEDDER_HF_MODEL_REPO,
-    detect_gpu_profile,
-    get_embedder_session,
-    load_models_cpu,
-    run_detector,
-    run_embedder_batch,
-)
+from model import _DETECTORS, _EMBEDDERS, load_pipeline
 
-SPACE_URL    = "https://huggingface.co/spaces/Be-Un-Merre-Human/Anime-Character-Detector"
-DETECTOR_URL = f"https://huggingface.co/{DETECTOR_HF_MODEL_REPO}"
-EMBEDDER_URL = f"https://huggingface.co/{EMBEDDER_HF_MODEL_REPO}"
 
-print("Initialising pipeline (CPU startup for ZeroGPU) …")
-detector, embedder_path = load_models_cpu()
+print("Initialising pipeline (CPU) …")
+detector, embedder_session = load_pipeline()
+DETECTOR_KEY = detector._key
+EMBEDDER_KEY = embedder_session._key
 db = PersonDatabase()
-print("Ready. GPU resources are acquired on demand inside @spaces.GPU.")
+print("Ready.")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 VIDEO_HINT = "Upload a video and click **Run Detection** to process it frame-by-frame."
 NO_METRICS = "Select a detection to see metrics."
-
-VIDEO_MIN_GPU_DURATION = 60
-VIDEO_MAX_GPU_DURATION = 180
 
 
 def _count_label(n: int) -> str:
@@ -64,56 +44,6 @@ def _media_kind(path):
 
 def _load_image(path) -> Image.Image:
     return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
-
-
-# --------------------------------------------------------------------------- #
-#  ZeroGPU entry points (pure pickle-safe inputs/outputs; no DB access inside)
-# --------------------------------------------------------------------------- #
-def _estimate_video_duration(path, blur_thr=video_inference.BLUR_THRESHOLD) -> int:
-    if not path:
-        return VIDEO_MIN_GPU_DURATION
-    try:
-        est = video_inference.estimate_gpu_seconds(path)
-        return int(min(max(est, VIDEO_MIN_GPU_DURATION), VIDEO_MAX_GPU_DURATION))
-    except Exception:
-        return VIDEO_MIN_GPU_DURATION
-
-
-@spaces.GPU(duration=30)
-def _gpu_detect_image(orig_image: Image.Image):
-    profile = detect_gpu_profile()
-    print(f"[image] {profile.summary()}")
-
-    boxes, scores, labels = run_detector(
-        detector, orig_image, device=profile.device, half=profile.yolo_half
-    )
-    if len(boxes) == 0:
-        return (
-            boxes,
-            scores,
-            labels,
-            np.empty((0, 0), dtype=np.float32),
-            f"{profile.summary()} | embedder: skipped",
-        )
-
-    crops = [orig_image.crop(tuple(float(v) for v in b)) for b in boxes]
-    embedder = get_embedder_session(embedder_path, profile)
-    embeddings = run_embedder_batch(embedder, crops, max_batch=profile.embed_batch)
-    info = (
-        f"{profile.summary()} | embedder: {embedder.runtime} ({embedder.emb_dim}d | "
-        f"thr={db_cfg.THRESHOLD_CONFIDENT:.3f}/{db_cfg.THRESHOLD_UNCERTAIN:.3f})"
-    )
-    return boxes, scores, labels, embeddings, info
-
-
-@spaces.GPU(duration=_estimate_video_duration)
-def _gpu_track_video(path: str, blur_thr: float):
-    profile = detect_gpu_profile()
-    print(f"[video] {profile.summary()}")
-    embedder = get_embedder_session(embedder_path, profile)
-    return video_inference.track_and_embed_video(
-        path, detector, embedder, blur_threshold=float(blur_thr), profile=profile
-    )
 
 
 # --------------------------------------------------------------------------- #
@@ -148,56 +78,205 @@ def on_file_change(path):
     )
 
 
-def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
-    """-> img_out, vid_out, dd, count, status, session, vid_status"""
+# --------------------------------------------------------------------------- #
+#  Run pipeline: CPU prepare -> ZeroGPU inference -> CPU DB & rendering
+# --------------------------------------------------------------------------- #
+def on_run_prepare(path, orig_image, blur_thr):
+    """CPU pre-flight: validate input and build a picklable payload before acquiring ZeroGPU."""
     kind = _media_kind(path)
-    keep = gr.update()
-
     if kind is None:
-        gr.Warning("Upload an image or a video first.")
-        return keep, keep, keep, keep, keep, keep, keep
+        raise gr.Error("Upload an image or a video first.")
 
     if kind == "image":
         if orig_image is None:
             orig_image = _load_image(path)
-        boxes, scores, _labels, embeddings, gpu_info = _gpu_detect_image(orig_image)
-        draw_image, options, status, session = inference.finalize_detection(
-            orig_image, boxes, scores, embeddings, db, session_det,
+        rgb_np = np.ascontiguousarray(np.asarray(orig_image.convert("RGB"), dtype=np.uint8))
+        job = {"kind": "image", "rgb_np": rgb_np}
+        return orig_image, job, gr.update(interactive=False), "Running detection on GPU…", gr.update()
+
+    cap = cv2.VideoCapture(path)
+    if not cap.isOpened():
+        raise gr.Error(f"Cannot open video: {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+
+    job = {
+        "kind": "video",
+        "path": path,
+        "blur_thr": float(blur_thr),
+        "fps": float(fps),
+        "total_frames": int(total_frames),
+    }
+    return (
+        orig_image,
+        job,
+        gr.update(interactive=False),
+        gr.update(),
+        "Tracking and embedding on GPU…",
+    )
+
+
+def _estimate_run_duration(gpu_job) -> int:
+    if not gpu_job:
+        return 15
+    if gpu_job.get("kind") == "image":
+        return inference._DETECT_EMBED_GPU_DURATION
+    return video_inference._estimate_gpu_duration(
+        gpu_job["path"],
+        DETECTOR_KEY,
+        EMBEDDER_KEY,
+        gpu_job["blur_thr"],
+        gpu_job["total_frames"],
+        gpu_job["fps"],
+    )
+
+
+@spaces.GPU(duration=_estimate_run_duration)
+def on_run_gpu(gpu_job):
+    """Bound directly to demo so ZeroGPU's startup scan registers it."""
+    if DETECTOR_KEY not in _DETECTORS:
+        raise KeyError(
+            f"Detector '{DETECTOR_KEY}' not found in ZeroGPU worker. "
+            "Ensure load_pipeline() runs at module level before demo.launch()."
         )
-        status = f"{status}  \n*({gpu_info})*"
+    if EMBEDDER_KEY not in _EMBEDDERS:
+        raise KeyError(
+            f"Embedder '{EMBEDDER_KEY}' not found in ZeroGPU worker. "
+            "Ensure load_pipeline() runs at module level before demo.launch()."
+        )
+
+    det = _DETECTORS[DETECTOR_KEY]
+    emb = _EMBEDDERS[EMBEDDER_KEY]
+    t0 = time.perf_counter()
+
+    if gpu_job["kind"] == "image":
+        boxes, scores, embeddings = inference._detect_and_embed_core(
+            gpu_job["rgb_np"], det, emb
+        )
+        return {
+            "kind": "image",
+            "boxes": boxes,
+            "scores": scores,
+            "embeddings": embeddings,
+            "gpu_seconds": time.perf_counter() - t0,
+        }
+
+    all_track_keys, frame_keys, frame_boxes, covis, closed_records, n_embedded = (
+        video_inference._track_and_embed_core(
+            gpu_job["path"], det, emb, gpu_job["blur_thr"]
+        )
+    )
+    return {
+        "kind": "video",
+        "path": gpu_job["path"],
+        "fps": gpu_job["fps"],
+        "all_track_keys": all_track_keys,
+        "frame_keys": frame_keys,
+        "frame_boxes": frame_boxes,
+        "covis": covis,
+        "closed_records": closed_records,
+        "n_embedded": n_embedded,
+        "gpu_seconds": time.perf_counter() - t0,
+    }
+
+
+def on_run_gpu_failure(gpu_job):
+    kind = (gpu_job or {}).get("kind")
+    img_status = "GPU step failed. See error message above and try again." if kind == "image" else gr.update()
+    vid_status = "GPU step failed. See error message above and try again." if kind == "video" else gr.update()
+    return None, None, gr.update(interactive=True), img_status, vid_status
+
+
+def on_run_postprocess(gpu_result, orig_image, progress=gr.Progress()):
+    """CPU post-step: LanceDB matching/writes, thumbnail crops, drawing, and FFmpeg encoding."""
+    keep = gr.update()
+    if not gpu_result:
+        return keep, keep, keep, keep, keep, keep, keep, None, None
+
+    if gpu_result["kind"] == "image":
+        boxes = gpu_result["boxes"]
+        scores = gpu_result["scores"]
+        embeddings = gpu_result["embeddings"]
+        if len(boxes) == 0:
+            return (
+                orig_image.copy(), keep,
+                gr.update(choices=[], value=None), _count_label(0),
+                "No characters detected.", {}, keep,
+                None, None,
+            )
+
+        rgb_pil = orig_image.convert("RGB")
+        crops = [rgb_pil.crop(tuple(float(v) for v in b)) for b in boxes]
+        new_session: dict = {}
+        for idx, (box, score, crop, emb) in enumerate(zip(boxes, scores, crops, embeddings)):
+            uid, name, sim = db.search(emb)
+            new_session[f"Detection_{idx}"] = {
+                "emb":        emb,
+                "thumbnail":  crop,
+                "bbox":       [float(v) for v in box],
+                "uid":        uid,
+                "name":       name,
+                "similarity": sim,
+                "score":      float(score),
+                "is_known":   uid is not None,
+                "saved":      False,
+            }
+
+        draw_image, options = inference._render(orig_image, new_session)
         first = options[0][1] if options else None
+        status = f"{len(options)} character(s) detected. (GPU: {gpu_result['gpu_seconds']:.2f}s)"
         return (
             draw_image, keep,
             gr.update(choices=options, value=first), _count_label(len(options)),
-            status, session, keep,
+            status, new_session, keep,
+            None, None,
         )
 
-    # ---- video (Pass 1 on ZeroGPU, Pass 2 matching & encoding on CPU) ----
-    progress(0.02, desc="Tracking & embedding on ZeroGPU…")
-    gpu_payload = _gpu_track_video(path, float(blur_thr))
+    # ---- video ----
+    path = gpu_result["path"]
+    fps = gpu_result["fps"]
+    frame_keys = gpu_result["frame_keys"]
+    frame_boxes = gpu_result["frame_boxes"]
+    covis = gpu_result["covis"]
+    closed_records = gpu_result["closed_records"]
+    all_track_keys = gpu_result["all_track_keys"]
+    n_embedded = gpu_result["n_embedded"]
+    gpu_s = gpu_result["gpu_seconds"]
 
-    def progress_cb(frac, msg):
-        progress(frac, desc=msg)
+    def report(frac: float, msg: str, lo: float = 0.0, hi: float = 1.0) -> None:
+        progress(min(lo + (hi - lo) * frac, 0.99), desc=msg)
 
-    final_path, uid_info, stats = video_inference.identify_and_render_video(
-        path, gpu_payload, db, progress_callback=progress_cb,
+    t1 = time.perf_counter()
+    key_info, uid_info = video_inference._identify_tracks_cpu(
+        db, covis, closed_records,
+        lambda f, m: report(f, m, 0.0, 0.25),
     )
-    dim_txt = f"{stats['embedder_dim']}d" if stats.get("embedder_dim") else "?d"
+    t2 = time.perf_counter()
+
+    out_path = video_inference._build_output_path(path)
+    encoder = video_inference._render(
+        path, out_path, fps, frame_keys, frame_boxes, key_info,
+        lambda f, m: report(f, m, 0.25, 1.0),
+    )
+    t3 = time.perf_counter()
+    progress(1.0, desc="Done")
+
+    frames = len(frame_keys)
+    db_s = t2 - t1
+    render_s = t3 - t2
+    total_s = gpu_s + db_s + render_s
     status = (
         "✓ **Video processing complete.**\n\n"
         f"- Identities in this video: **{len(uid_info)}**\n"
-        f"- Frames: {stats['frames']} in {stats['seconds']:.1f}s (**{stats['fps']:.1f} FPS**)\n"
-        f"- Tracks: {stats['tracks']} ({stats['tracks_labeled']} identified) · "
-        f"crops embedded: {stats['embedded']} (best crops per tracker ID)\n"
-        f"- Tracking & embedding (GPU): {stats['track_seconds']:.1f}s · "
-        f"matching & rendering (CPU): {stats['render_seconds']:.1f}s\n"
-        f"- GPU: `{stats['gpu']}` · embedder: `{stats['embedder']}` "
-        f"({dim_txt}, reid_thr={stats['reid_threshold']:.3f}, "
-        f"min_crop={stats['min_crop_sim']:.3f}, batch={stats['embed_batch']}) · "
-        f"encoder: `{stats['encoder']}`\n\n"
+        f"- Frames: {frames} in {total_s:.1f}s (**{frames / total_s if total_s > 0 else 0.0:.1f} FPS**)\n"
+        f"- Tracks: {len(all_track_keys)} ({len(key_info)} identified) · "
+        f"crops embedded: {n_embedded} (best crops per tracker ID)\n"
+        f"- Tracking (GPU): {gpu_s:.1f}s · DB matching: {db_s:.1f}s · rendering (CPU): {render_s:.1f}s\n"
+        f"- Encoder: `{encoder}`\n\n"
         "New identities are being saved to the database in the background."
     )
-    return keep, final_path, keep, keep, keep, keep, status
+    return keep, out_path, keep, keep, keep, keep, status, None, None
 
 
 # --------------------------------------------------------------------------- #
@@ -436,300 +515,11 @@ def on_mgr_delete_image(selected_row_uid, row_uids, selected_uid, search_text, l
 with gr.Blocks(title="Anime Character Detector") as demo:
     session_detections = gr.State({})
     orig_image = gr.State(None)
+    gpu_job_state = gr.State(None)
+    gpu_result_state = gr.State(None)
 
     mgr_visible_uids = gr.State([])
     mgr_row_uids = gr.State([])
     mgr_selected_row_uid = gr.State(None)
 
-    gr.Markdown("# Anime Character Detector")
-    gr.Markdown(
-        f"[Space]({SPACE_URL}) · "
-        f"Detector: [`{DETECTOR_HF_MODEL_REPO}`]({DETECTOR_URL}) · "
-        f"Embedder: [`{EMBEDDER_HF_MODEL_REPO}`]({EMBEDDER_URL})"
-    )
-
-    with gr.Tabs():
-        # =================================================================== #
-        #  TAB 1: Detection & Tracking
-        # =================================================================== #
-        with gr.Tab("Detection & Tracking") as tab_detect:
-            with gr.Row():
-                with gr.Column(scale=2, min_width=0):
-                    with gr.Group():
-                        gr.Markdown("### Input (image or video)")
-                        file_in = gr.File(
-                            label="Upload image or video",
-                            file_types=["image", "video"],
-                            type="filepath",
-                            show_label=False,
-                        )
-                        with gr.Accordion("Video settings", open=False):
-                            blur_thr = gr.Slider(
-                                0, 500, value=video_inference.BLUR_THRESHOLD, step=5,
-                                label="Blur threshold (Variance of Laplacian)",
-                                info="Crops below this are never sent to the embedder. Raise it if IDs are wrong; "
-                                     "lower it if too many boxes stay gray.",
-                            )
-                        btn_run = gr.Button("Run Detection", variant="primary")
-
-                    with gr.Group():
-                        gr.Markdown("### Output")
-                        img_out = gr.Image(type="pil", interactive=False, show_label=False, visible=True)
-                        vid_out = gr.Video(interactive=False, show_label=False, visible=False)
-
-                with gr.Column(scale=1, min_width=360):
-                    # ---- image review panel ----
-                    with gr.Column(visible=True) as review_col:
-                        with gr.Group():
-                            gr.Markdown("### Review & Assign")
-                            det_count = gr.Markdown(_count_label(0))
-
-                            gr.Markdown("#### Select Detection")
-                            dd_detections = gr.Dropdown(
-                                label="Detections", choices=[], interactive=True, show_label=False
-                            )
-                            with gr.Row():
-                                with gr.Column(scale=3):
-                                    lbl_metrics = gr.Markdown(NO_METRICS)
-                                with gr.Column(scale=2):
-                                    img_thumb = gr.Image(
-                                        type="pil", interactive=False, show_label=False, height=100
-                                    )
-
-                            gr.Markdown("---")
-                            btn_new_id = gr.Button("Assign New ID")
-                            btn_save = gr.Button("Save Identity", variant="primary")
-                            gr.Markdown("---")
-
-                            gr.Markdown("#### Add / Update Label")
-                            combo_identity = gr.Dropdown(
-                                label="Identities", choices=db.get_ui_options(),
-                                allow_custom_value=True, interactive=True, show_label=False, filterable=True,
-                            )
-                            status_out = gr.Markdown("")
-
-                    # ---- video summary panel ----
-                    with gr.Column(visible=False) as vid_col:
-                        with gr.Group():
-                            gr.Markdown("### Status & Summary")
-                            vid_status_out = gr.Markdown(VIDEO_HINT)
-
-        # =================================================================== #
-        #  TAB 2: Identity Manager
-        # =================================================================== #
-        with gr.Tab("Identity Manager") as tab_manage:
-            mgr_summary = gr.Markdown("")
-
-            with gr.Row():
-                mgr_search = gr.Textbox(
-                    label="Search",
-                    placeholder="Filter by ID number or label…",
-                    show_label=False,
-                    scale=3,
-                )
-                mgr_filter = gr.Dropdown(
-                    choices=["All", "Labeled", "Unlabeled"],
-                    value="All",
-                    show_label=False,
-                    interactive=True,
-                    scale=1,
-                )
-                btn_mgr_refresh = gr.Button("Refresh", scale=0)
-
-            with gr.Row():
-                # ---- Left: Identity Directory Table ----
-                with gr.Column(scale=5, min_width=320):
-                    with gr.Group():
-                        gr.Markdown("### Stored Identities")
-                        tbl_identities = gr.Dataframe(
-                            headers=["ID", "Label", "Images"],
-                            datatype=["number", "str", "number"],
-                            interactive=False,
-                            wrap=True,
-                        )
-
-                # ---- Right: Inspector, Merge, Delete & Crop Gallery ----
-                with gr.Column(scale=7, min_width=420):
-                    with gr.Group():
-                        gr.Markdown("### Manage Selected Identity")
-                        dd_mgr_uid = gr.Dropdown(
-                            label="Selected Identity",
-                            choices=[],
-                            interactive=True,
-                            filterable=True,
-                        )
-
-                        with gr.Row():
-                            txt_mgr_label = gr.Textbox(
-                                label="Label",
-                                placeholder="Character name (leave empty & save to clear label)",
-                                scale=3,
-                            )
-                            btn_mgr_rename = gr.Button("Save Label", variant="primary", scale=1)
-
-                        with gr.Row():
-                            dd_mgr_merge_target = gr.Dropdown(
-                                label="Merge selected identity into…",
-                                choices=[],
-                                interactive=True,
-                                filterable=True,
-                                scale=3,
-                            )
-                            btn_mgr_merge = gr.Button("Merge IDs", scale=1)
-
-                        with gr.Row():
-                            chk_mgr_del_id = gr.Checkbox(
-                                label="Confirm delete entire ID",
-                                value=False,
-                                scale=3,
-                            )
-                            btn_mgr_del_id = gr.Button("Delete Identity", variant="stop", scale=1)
-
-                        mgr_status = gr.Markdown("")
-
-                    with gr.Group():
-                        mgr_gallery_hdr = gr.Markdown("#### Stored Images (0)")
-                        mgr_gallery = gr.Gallery(
-                            label="Stored Crops",
-                            columns=5,
-                            height=340,
-                            object_fit="contain",
-                            allow_preview=True,
-                            show_label=False,
-                        )
-                        with gr.Row():
-                            mgr_img_info = gr.Markdown("Click an image above to select it for deletion.")
-                            btn_mgr_del_img = gr.Button(
-                                "Delete Selected Image", variant="stop", interactive=False, scale=0
-                            )
-
-    # ----------------------------------------------------------------------- #
-    #  Tab 1 Events
-    # ----------------------------------------------------------------------- #
-    file_in.change(
-        fn=on_file_change,
-        inputs=[file_in],
-        outputs=[img_out, vid_out, review_col, vid_col, dd_detections, det_count,
-                 lbl_metrics, img_thumb, status_out, session_detections, orig_image, vid_status_out],
-    )
-
-    btn_run.click(
-        fn=on_run,
-        inputs=[file_in, orig_image, session_detections, blur_thr],
-        outputs=[img_out, vid_out, dd_detections, det_count, status_out, session_detections, vid_status_out],
-        concurrency_limit=1,
-    )
-
-    dd_detections.change(
-        fn=on_select_detection,
-        inputs=[dd_detections, session_detections],
-        outputs=[lbl_metrics, img_thumb, combo_identity],
-    )
-
-    btn_new_id.click(
-        fn=on_assign_new_id,
-        inputs=[dd_detections, session_detections, orig_image],
-        outputs=[status_out, combo_identity, session_detections, img_out, dd_detections],
-    )
-
-    btn_save.click(
-        fn=on_save_and_label,
-        inputs=[dd_detections, session_detections, combo_identity, orig_image],
-        outputs=[status_out, combo_identity, session_detections, img_out, dd_detections],
-    )
-
-    # ----------------------------------------------------------------------- #
-    #  Tab 2 (Identity Manager) Events
-    # ----------------------------------------------------------------------- #
-    _MGR_OUTPUTS = [
-        mgr_summary,
-        tbl_identities,
-        mgr_visible_uids,
-        dd_mgr_uid,
-        txt_mgr_label,
-        dd_mgr_merge_target,
-        chk_mgr_del_id,
-        mgr_gallery_hdr,
-        mgr_gallery,
-        mgr_row_uids,
-        mgr_selected_row_uid,
-        mgr_img_info,
-        btn_mgr_del_img,
-        mgr_status,
-        combo_identity,
-    ]
-
-    tab_manage.select(
-        fn=on_mgr_refresh,
-        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    btn_mgr_refresh.click(
-        fn=on_mgr_refresh,
-        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    mgr_search.change(
-        fn=on_mgr_refresh,
-        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    mgr_filter.change(
-        fn=on_mgr_refresh,
-        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    tbl_identities.select(
-        fn=on_mgr_table_select,
-        inputs=[mgr_visible_uids, mgr_search, mgr_filter],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    dd_mgr_uid.input(
-        fn=on_mgr_dropdown_select,
-        inputs=[dd_mgr_uid, mgr_search, mgr_filter],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    btn_mgr_rename.click(
-        fn=on_mgr_rename,
-        inputs=[dd_mgr_uid, txt_mgr_label, mgr_search, mgr_filter],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    btn_mgr_merge.click(
-        fn=on_mgr_merge,
-        inputs=[dd_mgr_uid, dd_mgr_merge_target, mgr_search, mgr_filter],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    btn_mgr_del_id.click(
-        fn=on_mgr_delete_id,
-        inputs=[dd_mgr_uid, chk_mgr_del_id, mgr_search, mgr_filter],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    mgr_gallery.select(
-        fn=on_mgr_gallery_select,
-        inputs=[mgr_row_uids],
-        outputs=[mgr_selected_row_uid, mgr_img_info, btn_mgr_del_img],
-    )
-
-    btn_mgr_del_img.click(
-        fn=on_mgr_delete_image,
-        inputs=[mgr_selected_row_uid, mgr_row_uids, dd_mgr_uid, mgr_search, mgr_filter],
-        outputs=_MGR_OUTPUTS,
-    )
-
-    demo.load(
-        fn=on_mgr_refresh,
-        inputs=[mgr_search, mgr_filter, dd_mgr_uid],
-        outputs=_MGR_OUTPUTS,
-    )
-
-if __name__ == "__main__":
-    demo.queue().launch()
+    gr
