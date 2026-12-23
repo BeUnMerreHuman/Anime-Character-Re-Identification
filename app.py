@@ -3,19 +3,28 @@ import os
 import gradio as gr
 from PIL import Image, ImageOps
 
-import onnxruntime as ort
-ort.preload_dlls()
-
 import inference
 import video_inference
 from database import PersonDatabase
-from model import load_pipeline
+from model import (
+    DEFAULT_DETECTOR_REPO_ID,
+    DEFAULT_DETECTOR_WEIGHTS,
+    DEFAULT_EMBEDDER_DIR,
+    DEFAULT_EMBEDDER_REPO_ID,
+    load_pipeline,
+)
 
 
 print("Initialising pipeline …")
-detector, embedder_session = load_pipeline()
+detector, embedder = load_pipeline(
+    detector_weights=DEFAULT_DETECTOR_WEIGHTS,
+    embedder_path=DEFAULT_EMBEDDER_DIR,
+    detector_repo_id=DEFAULT_DETECTOR_REPO_ID,
+    embedder_repo_id=DEFAULT_EMBEDDER_REPO_ID,
+)
 db = PersonDatabase()
 print("Ready.")
+
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
@@ -39,7 +48,8 @@ def _media_kind(path):
 
 
 def _load_image(path) -> Image.Image:
-    return ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    with Image.open(path) as img:
+        return ImageOps.exif_transpose(img).convert("RGB")
 
 
 # --------------------------------------------------------------------------- #
@@ -48,29 +58,24 @@ def _load_image(path) -> Image.Image:
 def on_file_change(path):
     """-> img_out, vid_out, review_col, vid_col, dd, count, metrics, thumb, status, session, orig, vid_status"""
     kind = _media_kind(path)
-    blank_dd = gr.update(choices=[], value=None)
-
-    if kind == "video":
-        return (
-            gr.update(value=None, visible=False), gr.update(value=path, visible=True),
-            gr.update(visible=False), gr.update(visible=True),
-            blank_dd, _count_label(0), NO_METRICS, None, "", {}, None, VIDEO_HINT,
-        )
-
-    if kind == "image":
-        img = _load_image(path)
-        return (
-            gr.update(value=img, visible=True), gr.update(value=None, visible=False),
-            gr.update(visible=True), gr.update(visible=False),
-            blank_dd, _count_label(0), NO_METRICS, None, "", {}, img, VIDEO_HINT,
-        )
-
-    if path:
+    if path and kind is None:
         gr.Warning("Unsupported file type. Upload an image or a video.")
+
+    is_video = kind == "video"
+    img = _load_image(path) if kind == "image" else None
     return (
-        gr.update(value=None, visible=True), gr.update(value=None, visible=False),
-        gr.update(visible=True), gr.update(visible=False),
-        blank_dd, _count_label(0), NO_METRICS, None, "", {}, None, VIDEO_HINT,
+        gr.update(value=img, visible=not is_video),
+        gr.update(value=path if is_video else None, visible=is_video),
+        gr.update(visible=not is_video),
+        gr.update(visible=is_video),
+        gr.update(choices=[], value=None),
+        _count_label(0),
+        NO_METRICS,
+        None,
+        "",
+        {},
+        img,
+        VIDEO_HINT,
     )
 
 
@@ -87,7 +92,7 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         if orig_image is None:
             orig_image = _load_image(path)
         draw_image, options, status, session = inference.perform_detection(
-            orig_image, detector, embedder_session, db, session_det
+            orig_image, detector, embedder, db, session_det
         )
         first = options[0][1] if options else None
         return (
@@ -101,7 +106,7 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
         progress(frac, desc=msg)
 
     final_path, uid_info, stats = video_inference.process_video(
-        path, detector, embedder_session, db,
+        path, detector, embedder, db,
         blur_threshold=float(blur_thr), progress_callback=progress_cb,
     )
     status = (
@@ -123,10 +128,9 @@ def on_run(path, orig_image, session_det, blur_thr, progress=gr.Progress()):
 def on_select_detection(choice_key, session_det):
     metrics, thumbnail = inference.get_detection_metrics(choice_key, session_det)
     if metrics is None:
-        return "", None, gr.update()
+        return NO_METRICS, None, gr.update(value=None)
     det = session_det.get(choice_key, {})
-    label = det.get("label") or det.get("name")
-    return metrics, thumbnail, (gr.update(value=label) if label else gr.update())
+    return metrics, thumbnail, gr.update(value=det.get("name") or None)
 
 
 def _after_edit(success, choice_key, updated_session, original_image):
@@ -168,6 +172,7 @@ def _build_manager_state(
     status_msg: str | None = None,
 ):
     all_ids = db.list_identities()
+    by_uid = {item["uid"]: item for item in all_ids}
     total_ids = len(all_ids)
     labeled_ids = sum(1 for x in all_ids if x["label"])
     unlabeled_ids = total_ids - labeled_ids
@@ -189,7 +194,7 @@ def _build_manager_state(
         if q:
             uid_str = str(item["uid"])
             lbl_str = (item["label"] or "unlabeled").lower()
-            if q not in uid_str and f"id {uid_str}" not in q and q not in lbl_str:
+            if q not in uid_str and q not in f"id {uid_str}" and q not in lbl_str:
                 continue
         filtered.append(item)
 
@@ -200,9 +205,8 @@ def _build_manager_state(
     visible_uids = [item["uid"] for item in filtered]
 
     all_choices = [(_id_choice_label(item), item["uid"]) for item in all_ids]
-    all_uid_set = {item["uid"] for item in all_ids}
 
-    if preferred_uid in all_uid_set:
+    if preferred_uid in by_uid:
         selected_uid = preferred_uid
     elif visible_uids:
         selected_uid = visible_uids[0]
@@ -212,7 +216,7 @@ def _build_manager_state(
         selected_uid = None
 
     if selected_uid is not None:
-        current_label = db.get_label(selected_uid) or ""
+        current_label = by_uid[selected_uid]["label"] or ""
         merge_choices = [
             (_id_choice_label(item), item["uid"])
             for item in all_ids
@@ -232,7 +236,6 @@ def _build_manager_state(
         gallery_items = []
         gallery_hdr = "#### Stored Images (0)"
 
-    # Restore/advance selected gallery image if requested (e.g., right after deleting one)
     if preferred_row_idx is not None and row_uids:
         idx = min(max(0, preferred_row_idx), len(row_uids) - 1)
         sel_row_uid = row_uids[idx]
@@ -253,7 +256,7 @@ def _build_manager_state(
         gr.update(choices=all_choices, value=selected_uid),
         current_label,
         gr.update(choices=merge_choices, value=None),
-        False,                                          # reset delete-ID confirmation checkbox
+        False,
         gallery_hdr,
         gallery_items,
         row_uids,
@@ -261,7 +264,7 @@ def _build_manager_state(
         img_info,
         del_img_btn,
         status_msg if status_msg is not None else gr.update(),
-        gr.update(choices=db.get_ui_options()),         # keep Tab 1 label dropdown synced
+        gr.update(choices=db.get_ui_options()),
     )
 
 
@@ -365,7 +368,7 @@ with gr.Blocks(title="Anime Character Detector") as demo:
         # =================================================================== #
         #  TAB 1: Detection & Tracking
         # =================================================================== #
-        with gr.Tab("Detection & Tracking") as tab_detect:
+        with gr.Tab("Detection & Tracking"):
             with gr.Row():
                 with gr.Column(scale=2, min_width=0):
                     with gr.Group():
@@ -380,7 +383,7 @@ with gr.Blocks(title="Anime Character Detector") as demo:
                             blur_thr = gr.Slider(
                                 0, 500, value=video_inference.BLUR_THRESHOLD, step=5,
                                 label="Blur threshold (Variance of Laplacian)",
-                                info="Crops below this are never sent to DINOv3. Raise it if IDs are wrong; "
+                                info="Crops below this are never sent to the embedder. Raise it if IDs are wrong; "
                                      "lower it if too many boxes stay gray.",
                             )
                         btn_run = gr.Button("Run Detection", variant="primary")

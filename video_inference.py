@@ -20,6 +20,16 @@ from model import Detector, run_embedder_batch
 
 TRACKER_CFG               = "tracktrack.yaml"
 SCENE_CUT_THRESHOLD       = 32.0
+DUPLICATE_IOU_THRESHOLD   = 0.75    # suppress concentric duplicate tracker boxes in the same frame
+
+# Optional YOLO overrides for video tracking (None = inherit Detector defaults from model.py)
+TRACK_CONF: float | None         = 0.35   # e.g. 0.35 if higher conf fragments tracks on occlusions
+TRACK_IOU: float | None          = 0.50   # e.g. 0.50
+TRACK_IMGSZ: int | None          = None   # e.g. 960 or 1280 for small/distant characters
+TRACK_MAX_DET: int | None        = None
+TRACK_AGNOSTIC_NMS: bool | None  = True
+TRACK_HALF: bool | None          = None
+TRACK_AUGMENT: bool | None       = None
 
 TOP_CROPS_PER_TRACK       = 4       # crops sent to the embedder per TID (3-4 recommended)
 MIN_FRAME_GAP             = 12      # selected crops of one TID must be >= this many frames apart
@@ -41,9 +51,9 @@ ADD_EMB_MIN_SIM           = 0.80    # write floor (strictly > match thr so borde
 ADD_EMB_MAX_SIM           = 0.93    # write ceiling (skip near-duplicate viewpoints)
 COVIS_MIN_FRAMES          = 5       # ignore transient <5-frame co-visibility glitches
 MAX_EMBS_PER_UID          = 64
-MAX_EMBED_BATCH           = 64      # crops sent to the embedder per GPU pass
-MAX_JOBS_PER_PASS         = 16      # TIDs the identity worker groups into one embedder call
-DEBUG_REID                = False   # set True to print per-track scores for threshold calibration
+MAX_EMBED_BATCH           = 128     # crops sent to the embedder per GPU pass
+MAX_JOBS_PER_PASS         = 32      # TIDs the identity worker groups into one embedder call
+DEBUG_REID                = False   # set True to print per-track scores and suppressed duplicate boxes
 
 RENDER_CHUNK              = 16      # frames drawn in parallel per chunk
 PASS1_SHARE               = 0.70    # share of the progress bar used by pass 1
@@ -51,11 +61,12 @@ PASS1_SHARE               = 0.70    # share of the progress bar used by pass 1
 _VIDEO_POOL   = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
 _EPOCH_STRIDE = 1_000_000           # key = epoch * stride + tracker id  (epoch bumps on every scene cut)
 
+# BGR order for OpenCV drawing
 _PALETTE = [
-    (231,  76,  60), ( 46, 204, 113), ( 52, 152, 219), (241, 196,  15),
-    (155,  89, 182), (230, 126,  34), (236,  64, 122), ( 39, 174,  96),
-    (142,  68, 173), ( 22, 160, 133), (243, 156,  18), (192,  57,  43),
-    (  0, 188, 212), (103,  58, 183), (255, 112,  67), ( 96, 125, 139),
+    ( 60,  76, 231), (113, 204,  46), (219, 152,  52), ( 15, 196, 241),
+    (182,  89, 155), ( 34, 126, 230), (122,  64, 236), ( 96, 174,  39),
+    (142,  68, 173), (133, 160,  22), ( 18, 156, 243), ( 43,  57, 192),
+    (212, 188,   0), (183,  58, 103), ( 67, 112, 255), (139, 125,  96),
 ]
 _UNLABELED_COLOR = (170, 170, 170)
 
@@ -63,7 +74,7 @@ _UNLABELED_COLOR = (170, 170, 170)
 def get_colour_for_id(uid: int) -> tuple[int, int, int]:
     return _PALETTE[(uid - 1) % len(_PALETTE)]
 
-def _build_output_path(input_path: str) -> str: 
+def _build_output_path(input_path: str) -> str:
     base, _ = os.path.splitext(input_path)
     return f"{base}_output.mp4"
 
@@ -150,7 +161,7 @@ class _IdentityWorker:
                 jobs.append(nxt)
             try:
                 self._process(jobs)
-            except Exception as exc: 
+            except Exception as exc:
                 self.error = self.error or exc
 
     def _process(self, jobs: list[tuple[_Track, list[np.ndarray]]]) -> None:
@@ -384,6 +395,29 @@ def _resolve_tracker_cfg(cfg: str) -> str:
     return "bytetrack.yaml"
 
 
+def _build_track_kwargs(detector: Detector) -> dict:
+    track_kw = dict(
+        persist=True,
+        tracker=_resolve_tracker_cfg(TRACKER_CFG),
+        verbose=False,
+        **detector.infer_kwargs,
+    )
+    overrides = {
+        "conf": TRACK_CONF,
+        "iou": TRACK_IOU,
+        "imgsz": TRACK_IMGSZ,
+        "max_det": TRACK_MAX_DET,
+        "agnostic_nms": TRACK_AGNOSTIC_NMS,
+        "half": TRACK_HALF,
+        "augment": TRACK_AUGMENT,
+    }
+    is_cuda = str(track_kw.get("device", "")).lower().startswith("cuda")
+    for key, val in overrides.items():
+        if val is not None:
+            track_kw[key] = bool(val and is_cuda) if key == "half" else val
+    return track_kw
+
+
 def _reset_tracker(model) -> None:
     for t in getattr(getattr(model, "predictor", None), "trackers", None) or []:
         try:
@@ -401,6 +435,58 @@ def _extract(res, epoch: int):
     confs = b.conf.cpu().numpy().astype(np.float32)
     return keys, boxes, confs
 
+
+def _box_iou_matrix(boxes: np.ndarray) -> np.ndarray:
+    x1 = boxes[:, 0:1].astype(np.float32)
+    y1 = boxes[:, 1:2].astype(np.float32)
+    x2 = boxes[:, 2:3].astype(np.float32)
+    y2 = boxes[:, 3:4].astype(np.float32)
+    inter_x1 = np.maximum(x1, x1.T)
+    inter_y1 = np.maximum(y1, y1.T)
+    inter_x2 = np.minimum(x2, x2.T)
+    inter_y2 = np.minimum(y2, y2.T)
+    inter = np.maximum(0.0, inter_x2 - inter_x1) * np.maximum(0.0, inter_y2 - inter_y1)
+    area = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    union = area + area.T - inter
+    return inter / np.maximum(union, 1e-6)
+
+
+def _dedup_frame_detections(
+    keys: np.ndarray,
+    boxes: np.ndarray,
+    confs: np.ndarray,
+    tracks: dict[int, _Track],
+    frame_idx: int,
+    iou_thr: float = DUPLICATE_IOU_THRESHOLD,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if len(keys) <= 1:
+        return keys, boxes, confs
+
+    iou = _box_iou_matrix(boxes)
+
+    # Prefer already-identified tracks, then longer-lived tracks, then higher confidence
+    def _rank(i: int) -> tuple[int, int, float]:
+        st = tracks.get(int(keys[i]))
+        if st is None:
+            return (0, 0, float(confs[i]))
+        return (1 if st.uid is not None else 0, st.seen, float(confs[i]))
+
+    order = sorted(range(len(keys)), key=_rank, reverse=True)
+    keep: list[int] = []
+    for i in order:
+        suppressed_by = next((j for j in keep if iou[i, j] >= iou_thr), None)
+        if suppressed_by is None:
+            keep.append(i)
+        elif DEBUG_REID:
+            print(
+                f"[dedup] frame={frame_idx} dropped key={int(keys[i])} "
+                f"(conf={float(confs[i]):.2f}) overlapping key={int(keys[suppressed_by])} "
+                f"(iou={float(iou[i, suppressed_by]):.3f})"
+            )
+    keep.sort()
+    return keys[keep], boxes[keep], confs[keep]
+
+
 def _track_and_identify(input_path, detector, embedder_session, db, blur_threshold, report):
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
@@ -409,11 +495,17 @@ def _track_and_identify(input_path, detector, embedder_session, db, blur_thresho
 
     size_cap   = float(getattr(getattr(embedder_session, "config", None), "img_size", SIZE_CAP))
     model      = detector.new_tracking_model()
-    track_kw   = dict(persist=True, tracker=_resolve_tracker_cfg(TRACKER_CFG),
-                      verbose=False, **detector.infer_kwargs)
+    prev_predictor = getattr(model, "predictor", None)
+    if prev_predictor is not None:
+        print(
+            f"[video] warning: tracking model (id={id(model)}) had existing predictor "
+            f"{type(prev_predictor).__name__}; clearing before track()."
+        )
+        model.predictor = None
+    track_kw   = _build_track_kwargs(detector)
 
-    tracks: dict[int, _Track]        = {}
-    active: dict[int, _Track]        = {}
+    tracks: dict[int, _Track]         = {}
+    active: dict[int, _Track]         = {}
     covis:  dict[int, dict[int, int]] = {}
     lock = threading.Lock()
 
@@ -423,6 +515,9 @@ def _track_and_identify(input_path, detector, embedder_session, db, blur_thresho
     frame_keys: list[np.ndarray] = []
     frame_boxes: list[np.ndarray] = []
     epoch, prev_small, frame_idx = 0, None, 0
+    det_seconds = 0.0
+    embed_wait_seconds = 0.0
+    logged_device = False
 
     reader = _FrameReader(cap)
     reader.start()
@@ -444,8 +539,24 @@ def _track_and_identify(input_path, detector, embedder_session, db, blur_thresho
                         _reset_tracker(model)
                     prev_small = small
 
+                    t_det0 = time.perf_counter()
                     res = model.track(frame, **track_kw)[0]
+                    det_seconds += time.perf_counter() - t_det0
+
+                    if not logged_device:
+                        predictor = getattr(model, "predictor", None)
+                        resolved = getattr(predictor, "device", None) or track_kw.get("device")
+                        kind = "GPU" if str(resolved).lower().startswith("cuda") else "CPU"
+                        print(
+                            f"[video] YOLO tracking on {resolved} ({kind}) "
+                            f"(tracker={track_kw['tracker']}, conf={track_kw.get('conf')}, "
+                            f"iou={track_kw.get('iou')}, imgsz={track_kw.get('imgsz')}, "
+                            f"max_det={track_kw.get('max_det')}, half={track_kw.get('half')})"
+                        )
+                        logged_device = True
+
                     keys, boxes, confs = _extract(res, epoch)
+                    keys, boxes, confs = _dedup_frame_detections(keys, boxes, confs, tracks, frame_idx)
                     frame_keys.append(keys)
                     frame_boxes.append(boxes)
 
@@ -505,7 +616,9 @@ def _track_and_identify(input_path, detector, embedder_session, db, blur_thresho
                     _close_track(st, worker)
                 active.clear()
             finally:
+                t_wait0 = time.perf_counter()
                 worker.finish()
+                embed_wait_seconds = time.perf_counter() - t_wait0
     finally:
         reader.stop()
 
@@ -514,7 +627,7 @@ def _track_and_identify(input_path, detector, embedder_session, db, blur_thresho
     if frame_idx == 0:
         raise RuntimeError(f"Video contains no decodable frames: {input_path}")
 
-    return tracks, frame_keys, frame_boxes, worker.uid_info, worker.n_embedded
+    return tracks, frame_keys, frame_boxes, worker.uid_info, worker.n_embedded, det_seconds, embed_wait_seconds
 
 def _draw(frame: np.ndarray, keys: np.ndarray, boxes: np.ndarray, key_info: dict[int, tuple]) -> None:
     for k, (x1, y1, x2, y2) in zip(keys.tolist(), boxes.tolist()):
@@ -594,7 +707,7 @@ def process_video(
             progress_callback(min(lo + (hi - lo) * frac, 0.99), msg)
 
     t0 = time.perf_counter()
-    tracks, frame_keys, frame_boxes, uid_info, n_embedded = _track_and_identify(
+    tracks, frame_keys, frame_boxes, uid_info, n_embedded, det_seconds, embed_wait_seconds = _track_and_identify(
         input_path, detector, embedder_session, db, blur_threshold,
         lambda f, m: report(f, m, 0.0, PASS1_SHARE),
     )
@@ -609,16 +722,20 @@ def process_video(
 
     frames = len(frame_keys)
     elapsed = t2 - t0
+    track_seconds = t1 - t0
     stats = {
-        "frames":         frames,
-        "seconds":        elapsed,
-        "fps":            frames / elapsed if elapsed > 0 else 0.0,
-        "track_seconds":  t1 - t0,
-        "render_seconds": t2 - t1,
-        "tracks":         len(tracks),
-        "tracks_labeled": len(key_info),
-        "embedded":       n_embedded,
-        "encoder":        encoder,
+        "frames":             frames,
+        "seconds":            elapsed,
+        "fps":                frames / elapsed if elapsed > 0 else 0.0,
+        "track_seconds":      track_seconds,
+        "detect_seconds":     det_seconds,
+        "cpu_seconds":        max(track_seconds - det_seconds - embed_wait_seconds, 0.0),
+        "embed_wait_seconds": embed_wait_seconds,
+        "render_seconds":     t2 - t1,
+        "tracks":             len(tracks),
+        "tracks_labeled":     len(key_info),
+        "embedded":           n_embedded,
+        "encoder":            encoder,
     }
     if progress_callback:
         progress_callback(1.0, "Done")
